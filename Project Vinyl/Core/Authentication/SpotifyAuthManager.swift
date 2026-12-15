@@ -40,54 +40,126 @@ enum SpotifyAuthError: LocalizedError {
     }
 }
 
+/// Centralized, observable application-level authentication state. This is
+/// the single source of truth the whole app (root routing, the connect
+/// screen, diagnostics) reads to know what to show.
+enum VinylAuthState: Equatable {
+    /// Session restoration from the Keychain hasn't run yet.
+    case initializing
+    /// No valid session: never authorized, signed out, or restoration
+    /// determined the stored refresh token is no longer valid.
+    case disconnected
+    /// Either the interactive OAuth flow or a launch-time token refresh is
+    /// in progress.
+    case authenticating
+    /// A valid (or just-refreshed) access token is available.
+    case connected
+    /// A recoverable failure occurred; the message is safe to show to the
+    /// user. Stored credentials are preserved — see `restoreSession()`.
+    case error(String)
+}
+
 /// Drives the OAuth 2.0 Authorization Code Flow with PKCE against Spotify's
-/// accounts service, and keeps the resulting tokens in the Keychain.
+/// accounts service, keeps the resulting tokens in the Keychain, and tracks
+/// the app's overall connection state. This is the single authentication
+/// manager and token store for the whole app — the main application shell
+/// and the DEBUG diagnostics screen both read the same instance via
+/// `@Environment`.
 @MainActor
 @Observable
 final class SpotifyAuthManager: NSObject {
-    private(set) var isAuthorized: Bool
+    private(set) var state: VinylAuthState = .initializing
+
+    /// Preserved for existing call sites (diagnostics) that only care
+    /// whether a session is currently usable, not the full state machine.
+    var isAuthorized: Bool { state == .connected }
 
     private let tokenStore = SpotifyTokenStore()
     private var codeVerifier: String?
     private var pendingState: String?
     private var authSession: ASWebAuthenticationSession?
 
-    override init() {
-        isAuthorized = tokenStore.load() != nil
-        super.init()
+    /// Coalesces concurrent refresh attempts into a single in-flight
+    /// request, so two callers racing on an expired token (e.g. a
+    /// diagnostics call and a launch-time restoration) never fire two
+    /// simultaneous refreshes against the same refresh token.
+    private var refreshTask: Task<SpotifyTokens, Error>?
+
+    /// Runs once at launch: checks the Keychain, restores an existing
+    /// session if the access token is still valid, refreshes it if expired,
+    /// and otherwise leaves the app in a clean `.disconnected` state so the
+    /// connect screen can prompt for interactive authentication. Safe to
+    /// call more than once — only the first call (while still
+    /// `.initializing`) does anything.
+    func restoreSession() async {
+        guard state == .initializing else { return }
+
+        guard let tokens = tokenStore.load() else {
+            state = .disconnected
+            return
+        }
+
+        if !tokens.isExpired {
+            state = .connected
+            return
+        }
+
+        state = .authenticating
+        do {
+            _ = try await refresh(using: tokens.refreshToken)
+            state = .connected
+        } catch SpotifyAuthError.tokenRequestFailed(let status) where status == 400 || status == 401 {
+            // The refresh token itself was rejected (revoked/expired) — an
+            // expected terminal outcome, not a transient failure. Clear the
+            // stale credentials and let the user reconnect.
+            try? tokenStore.clear()
+            state = .disconnected
+        } catch {
+            // Transient failure (network, server, decoding) — preserve the
+            // stored credentials and let the user retry rather than forcing
+            // a full re-authorization.
+            state = .error(error.localizedDescription)
+        }
     }
 
     func authorize() async throws {
-        let verifier = SpotifyPKCE.generateCodeVerifier()
-        let challenge = SpotifyPKCE.codeChallenge(for: verifier)
-        codeVerifier = verifier
+        state = .authenticating
+        do {
+            let verifier = SpotifyPKCE.generateCodeVerifier()
+            let challenge = SpotifyPKCE.codeChallenge(for: verifier)
+            codeVerifier = verifier
 
-        let state = UUID().uuidString
-        pendingState = state
+            let authState = UUID().uuidString
+            pendingState = authState
 
-        guard var components = URLComponents(
-            url: SpotifyConfiguration.authorizationEndpoint,
-            resolvingAgainstBaseURL: false
-        ) else {
-            throw SpotifyAuthError.invalidAuthorizationURL
+            guard var components = URLComponents(
+                url: SpotifyConfiguration.authorizationEndpoint,
+                resolvingAgainstBaseURL: false
+            ) else {
+                throw SpotifyAuthError.invalidAuthorizationURL
+            }
+
+            components.queryItems = [
+                URLQueryItem(name: "client_id", value: SpotifyConfiguration.clientID),
+                URLQueryItem(name: "response_type", value: "code"),
+                URLQueryItem(name: "redirect_uri", value: SpotifyConfiguration.redirectURI),
+                URLQueryItem(name: "code_challenge_method", value: "S256"),
+                URLQueryItem(name: "code_challenge", value: challenge),
+                URLQueryItem(name: "scope", value: SpotifyConfiguration.initialScopes.joined(separator: " ")),
+                URLQueryItem(name: "state", value: authState),
+            ]
+
+            guard let authURL = components.url else {
+                throw SpotifyAuthError.invalidAuthorizationURL
+            }
+
+            let callbackURL = try await presentAuthenticationSession(for: authURL)
+            try await exchangeCodeForTokens(callbackURL: callbackURL)
+            state = .connected
+        } catch {
+            state = .error(error.localizedDescription)
+            throw error
         }
-
-        components.queryItems = [
-            URLQueryItem(name: "client_id", value: SpotifyConfiguration.clientID),
-            URLQueryItem(name: "response_type", value: "code"),
-            URLQueryItem(name: "redirect_uri", value: SpotifyConfiguration.redirectURI),
-            URLQueryItem(name: "code_challenge_method", value: "S256"),
-            URLQueryItem(name: "code_challenge", value: challenge),
-            URLQueryItem(name: "scope", value: SpotifyConfiguration.initialScopes.joined(separator: " ")),
-            URLQueryItem(name: "state", value: state),
-        ]
-
-        guard let authURL = components.url else {
-            throw SpotifyAuthError.invalidAuthorizationURL
-        }
-
-        let callbackURL = try await presentAuthenticationSession(for: authURL)
-        try await exchangeCodeForTokens(callbackURL: callbackURL)
     }
 
     /// Returns a usable access token, refreshing first if the stored token is
@@ -108,7 +180,7 @@ final class SpotifyAuthManager: NSObject {
 
     func signOut() {
         try? tokenStore.clear()
-        isAuthorized = false
+        state = .disconnected
     }
 
     // MARK: - ASWebAuthenticationSession
@@ -161,7 +233,6 @@ final class SpotifyAuthManager: NSObject {
 
             codeVerifier = nil
             try tokenStore.save(tokens)
-            isAuthorized = true
             return
         }
 
@@ -173,16 +244,27 @@ final class SpotifyAuthManager: NSObject {
     }
 
     private func refresh(using refreshToken: String) async throws -> SpotifyTokens {
-        let tokens = try await requestTokens(
-            parameters: [
-                "grant_type": "refresh_token",
-                "refresh_token": refreshToken,
-                "client_id": SpotifyConfiguration.clientID,
-            ],
-            fallbackRefreshToken: refreshToken
-        )
-        try tokenStore.save(tokens)
-        return tokens
+        if let refreshTask {
+            return try await refreshTask.value
+        }
+
+        let task = Task<SpotifyTokens, Error> { [weak self] in
+            guard let self else { throw SpotifyAuthError.notAuthorized }
+            let tokens = try await self.requestTokens(
+                parameters: [
+                    "grant_type": "refresh_token",
+                    "refresh_token": refreshToken,
+                    "client_id": SpotifyConfiguration.clientID,
+                ],
+                fallbackRefreshToken: refreshToken
+            )
+            try self.tokenStore.save(tokens)
+            return tokens
+        }
+        refreshTask = task
+
+        defer { refreshTask = nil }
+        return try await task.value
     }
 
     private func requestTokens(
