@@ -26,12 +26,31 @@ final class SpotifyService {
         return response.artists.items
     }
 
-    func fetchArtistAlbums(artistID: String, limit: Int = 20) async throws -> [SpotifyAlbum] {
-        let response: SpotifyPagingObject<SpotifyAlbum> = try await client.get(
+    /// Spotify caps this endpoint's `limit` at 10 (unlike most other paging
+    /// endpoints, which allow up to 50) — requesting more returns a 400.
+    /// `include_groups=album` excludes singles/compilations/appearances so
+    /// only full albums come back. Follows `next` until all pages are fetched.
+    func fetchArtistAlbums(artistID: String) async throws -> [SpotifyAlbum] {
+        var allAlbums: [SpotifyAlbum] = []
+
+        var response: SpotifyPagingObject<SpotifyAlbum> = try await client.get(
             "artists/\(artistID)/albums",
-            queryItems: [URLQueryItem(name: "limit", value: String(limit))]
+            queryItems: [
+                URLQueryItem(name: "include_groups", value: "album"),
+                URLQueryItem(name: "limit", value: "10"),
+            ]
         )
-        return response.items
+        allAlbums.append(contentsOf: response.items)
+
+        // Defensive cap so a misbehaving `next` link can't loop forever.
+        var pagesFetched = 1
+        while let nextURLString = response.next, let nextURL = URL(string: nextURLString), pagesFetched < 50 {
+            response = try await client.get(absoluteURL: nextURL)
+            allAlbums.append(contentsOf: response.items)
+            pagesFetched += 1
+        }
+
+        return allAlbums
     }
 
     func fetchAlbumDetail(albumID: String) async throws -> SpotifyAlbumDetail {

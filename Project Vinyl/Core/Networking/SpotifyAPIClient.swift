@@ -7,9 +7,9 @@ enum SpotifyAPIError: LocalizedError {
     case invalidResponse
     case transportError(underlying: Error)
     case decodingFailed(underlying: Error)
-    case restricted(status: Int, reason: String?, message: String?)
-    case rateLimited(retryAfterSeconds: Int?)
-    case httpError(status: Int, message: String?)
+    case restricted(status: Int, url: String, reason: String?, message: String?)
+    case rateLimited(status: Int, url: String, retryAfterSeconds: Int?)
+    case httpError(status: Int, url: String, message: String?)
 
     var errorDescription: String? {
         switch self {
@@ -21,20 +21,36 @@ enum SpotifyAPIError: LocalizedError {
             return "Network error: \(underlying.localizedDescription)"
         case .decodingFailed:
             return "Received an unexpected response shape from Spotify."
-        case .restricted(let status, let reason, let message):
+        case .restricted(let status, let url, let reason, let message):
+            let base: String
             if reason == "PREMIUM_REQUIRED" {
-                return "This action requires Spotify Premium."
+                base = "This action requires Spotify Premium."
+            } else {
+                base = "Spotify restricted this request\(reason.map { " [\($0)]" } ?? "")\(message.map { ": \($0)" } ?? "")."
             }
-            return "Spotify restricted this request (\(status))\(reason.map { " [\($0)]" } ?? "")\(message.map { ": \($0)" } ?? "")."
-        case .rateLimited(let retryAfterSeconds):
-            if let retryAfterSeconds {
-                return "Rate limited by Spotify. Retry after \(retryAfterSeconds)s."
-            }
-            return "Rate limited by Spotify. Please retry shortly."
-        case .httpError(let status, let message):
-            return "Spotify API error (\(status))\(message.map { ": \($0)" } ?? "")."
+            return "\(base)\nHTTP \(status) · \(url)"
+        case .rateLimited(let status, let url, let retryAfterSeconds):
+            let base = retryAfterSeconds.map { "Rate limited by Spotify. Retry after \($0)s." }
+                ?? "Rate limited by Spotify. Please retry shortly."
+            return "\(base)\nHTTP \(status) · \(url)"
+        case .httpError(let status, let url, let message):
+            return "Spotify API error\(message.map { ": \($0)" } ?? "").\nHTTP \(status) · \(url)"
         }
     }
+}
+
+/// Strips any query item that could carry a credential before a URL is shown
+/// in diagnostic output. None of this client's own requests put tokens in the
+/// URL (the bearer token is header-only), but this guards future endpoints too.
+private func sanitizedURLString(_ url: URL) -> String {
+    guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+        return url.absoluteString
+    }
+    let sensitiveKeys: Set<String> = ["access_token", "refresh_token", "token", "client_secret", "authorization"]
+    components.queryItems = components.queryItems?.map { item in
+        sensitiveKeys.contains(item.name.lowercased()) ? URLQueryItem(name: item.name, value: "REDACTED") : item
+    }
+    return components.url?.absoluteString ?? url.absoluteString
 }
 
 private struct SpotifyErrorEnvelope: Decodable {
@@ -60,7 +76,17 @@ final class SpotifyAPIClient {
     }
 
     func get<T: Decodable>(_ path: String, queryItems: [URLQueryItem] = []) async throws -> T {
-        guard let data = try await send(method: "GET", path: path, queryItems: queryItems, body: nil) else {
+        let url = try resolveURL(path: path, queryItems: queryItems)
+        guard let data = try await send(method: "GET", url: url, body: nil) else {
+            throw SpotifyAPIError.invalidResponse
+        }
+        return try decode(data)
+    }
+
+    /// Follows a paging object's `next` link directly, since Spotify returns it as a
+    /// complete absolute URL (already including the original query parameters).
+    func get<T: Decodable>(absoluteURL: URL) async throws -> T {
+        guard let data = try await send(method: "GET", url: absoluteURL, body: nil) else {
             throw SpotifyAPIError.invalidResponse
         }
         return try decode(data)
@@ -68,7 +94,8 @@ final class SpotifyAPIClient {
 
     /// For endpoints that may legitimately return 204 No Content (e.g. no active playback).
     func getOptional<T: Decodable>(_ path: String, queryItems: [URLQueryItem] = []) async throws -> T? {
-        guard let data = try await send(method: "GET", path: path, queryItems: queryItems, body: nil) else {
+        let url = try resolveURL(path: path, queryItems: queryItems)
+        guard let data = try await send(method: "GET", url: url, body: nil) else {
             return nil
         }
         return try decode(data)
@@ -76,7 +103,8 @@ final class SpotifyAPIClient {
 
     func put(_ path: String, queryItems: [URLQueryItem] = [], jsonBody: [String: Any] = [:]) async throws {
         let bodyData = jsonBody.isEmpty ? nil : try? JSONSerialization.data(withJSONObject: jsonBody)
-        _ = try await send(method: "PUT", path: path, queryItems: queryItems, body: bodyData)
+        let url = try resolveURL(path: path, queryItems: queryItems)
+        _ = try await send(method: "PUT", url: url, body: bodyData)
     }
 
     private func decode<T: Decodable>(_ data: Data) throws -> T {
@@ -87,20 +115,7 @@ final class SpotifyAPIClient {
         }
     }
 
-    private func send(
-        method: String,
-        path: String,
-        queryItems: [URLQueryItem],
-        body: Data?,
-        isRetry: Bool = false
-    ) async throws -> Data? {
-        let accessToken: String
-        do {
-            accessToken = try await authManager.validAccessToken(forceRefresh: isRetry)
-        } catch {
-            throw SpotifyAPIError.notAuthorized
-        }
-
+    private func resolveURL(path: String, queryItems: [URLQueryItem]) throws -> URL {
         guard var components = URLComponents(
             url: SpotifyConfiguration.apiBaseURL.appendingPathComponent(path),
             resolvingAgainstBaseURL: false
@@ -112,6 +127,21 @@ final class SpotifyAPIClient {
         }
         guard let url = components.url else {
             throw SpotifyAPIError.invalidResponse
+        }
+        return url
+    }
+
+    private func send(
+        method: String,
+        url: URL,
+        body: Data?,
+        isRetry: Bool = false
+    ) async throws -> Data? {
+        let accessToken: String
+        do {
+            accessToken = try await authManager.validAccessToken(forceRefresh: isRetry)
+        } catch {
+            throw SpotifyAPIError.notAuthorized
         }
 
         var request = URLRequest(url: url)
@@ -139,22 +169,27 @@ final class SpotifyAPIClient {
             return httpResponse.statusCode == 204 ? nil : data
         case 401:
             if !isRetry {
-                return try await send(method: method, path: path, queryItems: queryItems, body: body, isRetry: true)
+                return try await send(method: method, url: url, body: body, isRetry: true)
             }
             throw SpotifyAPIError.notAuthorized
         case 403:
             let envelope = try? JSONDecoder().decode(SpotifyErrorEnvelope.self, from: data)
             throw SpotifyAPIError.restricted(
                 status: httpResponse.statusCode,
+                url: sanitizedURLString(url),
                 reason: envelope?.error.reason,
                 message: envelope?.error.message
             )
         case 429:
             let retryAfter = httpResponse.value(forHTTPHeaderField: "Retry-After").flatMap(Int.init)
-            throw SpotifyAPIError.rateLimited(retryAfterSeconds: retryAfter)
+            throw SpotifyAPIError.rateLimited(status: httpResponse.statusCode, url: sanitizedURLString(url), retryAfterSeconds: retryAfter)
         default:
             let envelope = try? JSONDecoder().decode(SpotifyErrorEnvelope.self, from: data)
-            throw SpotifyAPIError.httpError(status: httpResponse.statusCode, message: envelope?.error.message)
+            throw SpotifyAPIError.httpError(
+                status: httpResponse.statusCode,
+                url: sanitizedURLString(url),
+                message: envelope?.error.message
+            )
         }
     }
 }

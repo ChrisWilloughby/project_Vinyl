@@ -69,6 +69,7 @@ struct SpotifyFollowedArtistsResponse: Decodable {
 struct SpotifyAlbum: Decodable {
     let id: String
     let name: String
+    let uri: String
     let albumType: String?
     let releaseDate: String?
     let totalTracks: Int?
@@ -76,7 +77,7 @@ struct SpotifyAlbum: Decodable {
     let artists: [SpotifySimplifiedArtist]?
 
     enum CodingKeys: String, CodingKey {
-        case id, name, images, artists
+        case id, name, uri, images, artists
         case albumType = "album_type"
         case releaseDate = "release_date"
         case totalTracks = "total_tracks"

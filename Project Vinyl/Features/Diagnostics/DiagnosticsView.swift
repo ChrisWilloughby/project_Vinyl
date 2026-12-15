@@ -12,6 +12,8 @@ struct DiagnosticsView: View {
     @State private var artistID = ""
     @State private var albumID = ""
     @State private var albumURI = ""
+    @State private var selectedArtistName: String?
+    @State private var selectedAlbumName: String?
     @State private var lastDevices: [SpotifyDevice] = []
 
     private var service: SpotifyService {
@@ -56,6 +58,12 @@ struct DiagnosticsView: View {
             Button("Sign Out", role: .destructive) {
                 authManager.signOut()
                 results.removeAll()
+                artistID = ""
+                albumID = ""
+                albumURI = ""
+                selectedArtistName = nil
+                selectedAlbumName = nil
+                lastDevices = []
             }
             .disabled(!authManager.isAuthorized)
         }
@@ -64,8 +72,19 @@ struct DiagnosticsView: View {
     private var inputsSection: some View {
         Section("Test Inputs") {
             TextField("Artist ID", text: $artistID)
+            if let selectedArtistName {
+                Text("Selected artist: \(selectedArtistName) (\(artistID))")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+
             TextField("Album ID", text: $albumID)
             TextField("Album URI (spotify:album:...)", text: $albumURI)
+            if let selectedAlbumName {
+                Text("Selected album: \(selectedAlbumName) (\(albumID))")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 
@@ -79,13 +98,24 @@ struct DiagnosticsView: View {
 
             Button("Get Followed Artists") {
                 run(title: "Followed Artists") {
-                    try await service.fetchFollowedArtists().summary
+                    let artists = try await service.fetchFollowedArtists()
+                    if let first = artists.first {
+                        artistID = first.id
+                        selectedArtistName = first.name
+                    }
+                    return artists.summary
                 }
             }
 
             Button("Get Artist Albums") {
                 run(title: "Artist Albums") {
-                    try await service.fetchArtistAlbums(artistID: artistID).summary
+                    let albums = try await service.fetchArtistAlbums(artistID: artistID)
+                    if let first = albums.first {
+                        albumID = first.id
+                        albumURI = first.uri
+                        selectedAlbumName = first.name
+                    }
+                    return albums.summary
                 }
             }
             .disabled(artistID.isEmpty)
