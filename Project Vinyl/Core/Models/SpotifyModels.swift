@@ -72,6 +72,7 @@ struct SpotifyAlbum: Decodable {
     let uri: String
     let albumType: String?
     let releaseDate: String?
+    let releaseDatePrecision: String?
     let totalTracks: Int?
     let images: [SpotifyImage]?
     let artists: [SpotifySimplifiedArtist]?
@@ -80,6 +81,7 @@ struct SpotifyAlbum: Decodable {
         case id, name, uri, images, artists
         case albumType = "album_type"
         case releaseDate = "release_date"
+        case releaseDatePrecision = "release_date_precision"
         case totalTracks = "total_tracks"
     }
 }

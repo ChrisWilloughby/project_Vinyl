@@ -9,29 +9,12 @@ private enum CollectionFilter: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-private struct MockAlbum: Identifiable {
-    let id = UUID()
-    let title: String
-    let artist: String
-    let year: String
-}
-
-/// Mock data for visual validation only. Live Spotify-backed fetching
-/// arrives in a later phase — see `SpotifyService.fetchFollowedArtists`
-/// and `fetchArtistAlbums` for the real data this will eventually use.
-private let mockCollectionAlbums: [MockAlbum] = [
-    MockAlbum(title: "Blue Hours", artist: "Mara Vale", year: "2021"),
-    MockAlbum(title: "Field Notes", artist: "Eli Commons", year: "2025"),
-    MockAlbum(title: "Night Geometry", artist: "Mara Vale", year: "2025"),
-    MockAlbum(title: "Salt Lines", artist: "North Arcade", year: "2024"),
-    MockAlbum(title: "Soft Static", artist: "June Atlas", year: "2023"),
-    MockAlbum(title: "Stillwater", artist: "Unknown Artist", year: "—"),
-]
-
 /// The default destination: the user's album collection. Filtering,
 /// searching, and sorting are presented but not yet functional — wired up
 /// in Phase 03.
 struct CollectionView: View {
+    @Environment(SpotifyAuthManager.self) private var authManager
+    @State private var viewModel: CollectionViewModel?
     @State private var selectedFilter: CollectionFilter = .artists
     @State private var isAscending = true
 
@@ -57,6 +40,17 @@ struct CollectionView: View {
         // Dynamic Island, and scrollable content still stops above the tab
         // bar, because the ScrollView itself never ignores safe areas.
         .background(VinylColor.background.ignoresSafeArea())
+        .task {
+            // Guarded so this only ever runs once per CollectionView
+            // lifetime — the view stays alive (hidden, not torn down) across
+            // tab switches, so its loaded state is naturally preserved.
+            if viewModel == nil {
+                let service = SpotifyService(client: SpotifyAPIClient(authManager: authManager))
+                let model = CollectionViewModel(service: service)
+                viewModel = model
+                model.load()
+            }
+        }
         #if DEBUG
         .sheet(isPresented: $showsDeveloperMenu) {
             DeveloperMenuView()
@@ -97,25 +91,83 @@ struct CollectionView: View {
             HStack {
                 VinylSectionLabel(title: "Albums from followed artists")
                 Spacer()
+                if isFetchingMore {
+                    ProgressView()
+                        .tint(VinylColor.accent)
+                        .accessibilityLabel(Text("Loading albums"))
+                }
                 sortControl
             }
 
-            LazyVGrid(
-                columns: [
-                    GridItem(.flexible(), spacing: VinylSpacing.xl, alignment: .top),
-                    GridItem(.flexible(), alignment: .top),
-                ],
-                spacing: VinylSpacing.lg
-            ) {
-                ForEach(mockCollectionAlbums) { album in
-                    VinylAlbumCard(
-                        artworkURL: nil,
-                        title: album.title,
-                        artistName: album.artist,
-                        releaseYear: album.year
-                    )
+            albumsContent
+        }
+    }
+
+    private var isFetchingMore: Bool {
+        switch viewModel?.state {
+        case .initialLoading, .progressiveLoading:
+            return true
+        default:
+            return false
+        }
+    }
+
+    @ViewBuilder
+    private var albumsContent: some View {
+        switch viewModel?.state {
+        case .none, .initialLoading:
+            EmptyView()
+
+        case .progressiveLoading(let albums), .loaded(let albums):
+            albumsGrid(albums)
+
+        case .empty:
+            Text("No albums found yet. Follow some artists on Spotify to see their albums here.")
+                .vinylTypography(.body)
+                .foregroundStyle(VinylColor.secondaryText)
+
+        case .error(let message, let albums):
+            VStack(alignment: .leading, spacing: VinylSpacing.lg) {
+                if !albums.isEmpty {
+                    albumsGrid(albums)
                 }
+                errorBanner(message: message)
             }
+        }
+    }
+
+    private func albumsGrid(_ albums: [CollectionAlbum]) -> some View {
+        LazyVGrid(
+            columns: [
+                GridItem(.flexible(), spacing: VinylSpacing.xl, alignment: .top),
+                GridItem(.flexible(), alignment: .top),
+            ],
+            spacing: VinylSpacing.lg
+        ) {
+            ForEach(albums) { album in
+                VinylAlbumCard(
+                    artworkURL: album.artworkURL,
+                    title: album.title,
+                    artistName: album.artistName,
+                    releaseYear: album.releaseYear
+                )
+            }
+        }
+    }
+
+    private func errorBanner(message: String) -> some View {
+        VStack(alignment: .leading, spacing: VinylSpacing.md) {
+            Text(message)
+                .vinylTypography(.metadata)
+                .foregroundStyle(VinylColor.secondaryText)
+
+            Button("Retry") {
+                viewModel?.retry()
+            }
+            .buttonStyle(.plain)
+            .vinylTypography(.filter)
+            .foregroundStyle(VinylColor.accent)
+            .frame(minHeight: VinylMetrics.minimumInteractiveTarget)
         }
     }
 
@@ -137,6 +189,48 @@ struct CollectionView: View {
     }
 }
 
-#Preview {
+// MARK: - Preview-only mock data
+
+private struct MockAlbum: Identifiable {
+    let id = UUID()
+    let title: String
+    let artist: String
+    let year: String
+}
+
+private let mockCollectionAlbums: [MockAlbum] = [
+    MockAlbum(title: "Blue Hours", artist: "Mara Vale", year: "2021"),
+    MockAlbum(title: "Field Notes", artist: "Eli Commons", year: "2025"),
+    MockAlbum(title: "Night Geometry", artist: "Mara Vale", year: "2025"),
+    MockAlbum(title: "Salt Lines", artist: "North Arcade", year: "2024"),
+    MockAlbum(title: "Soft Static", artist: "June Atlas", year: "2023"),
+    MockAlbum(title: "Stillwater", artist: "Unknown Artist", year: "—"),
+]
+
+#Preview("Collection (live, unauthenticated)") {
     CollectionView()
+        .environment(SpotifyAuthManager())
+}
+
+#Preview("Album grid (mock data)") {
+    ScrollView {
+        LazyVGrid(
+            columns: [
+                GridItem(.flexible(), spacing: VinylSpacing.xl, alignment: .top),
+                GridItem(.flexible(), alignment: .top),
+            ],
+            spacing: VinylSpacing.lg
+        ) {
+            ForEach(mockCollectionAlbums) { album in
+                VinylAlbumCard(
+                    artworkURL: nil,
+                    title: album.title,
+                    artistName: album.artist,
+                    releaseYear: album.year
+                )
+            }
+        }
+        .padding(VinylSpacing.xxl)
+    }
+    .background(VinylColor.background.ignoresSafeArea())
 }
