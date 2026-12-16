@@ -1,4 +1,5 @@
 import SwiftUI
+import SwiftData
 
 private enum CollectionFilter: String, CaseIterable, Identifiable {
     case artists = "Artists"
@@ -14,6 +15,7 @@ private enum CollectionFilter: String, CaseIterable, Identifiable {
 /// in Phase 03.
 struct CollectionView: View {
     @Environment(SpotifyAuthManager.self) private var authManager
+    @Environment(\.modelContext) private var modelContext
     @State private var viewModel: CollectionViewModel?
     @State private var selectedFilter: CollectionFilter = .artists
     @State private var isAscending = true
@@ -40,13 +42,17 @@ struct CollectionView: View {
         // Dynamic Island, and scrollable content still stops above the tab
         // bar, because the ScrollView itself never ignores safe areas.
         .background(VinylColor.background.ignoresSafeArea())
+        .refreshable {
+            await viewModel?.refreshAsync()
+        }
         .task {
             // Guarded so this only ever runs once per CollectionView
             // lifetime — the view stays alive (hidden, not torn down) across
             // tab switches, so its loaded state is naturally preserved.
             if viewModel == nil {
                 let service = SpotifyService(client: SpotifyAPIClient(authManager: authManager))
-                let model = CollectionViewModel(service: service)
+                let repository = CollectionRepository(modelContext: modelContext)
+                let model = CollectionViewModel(service: service, repository: repository)
                 viewModel = model
                 model.load()
             }
@@ -210,6 +216,7 @@ private let mockCollectionAlbums: [MockAlbum] = [
 #Preview("Collection (live, unauthenticated)") {
     CollectionView()
         .environment(SpotifyAuthManager())
+        .modelContainer(for: [CachedArtist.self, CachedAlbum.self, CollectionSyncMetadata.self], inMemory: true)
 }
 
 #Preview("Album grid (mock data)") {

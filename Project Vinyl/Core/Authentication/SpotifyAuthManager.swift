@@ -180,6 +180,9 @@ final class SpotifyAuthManager: NSObject {
 
     func signOut() {
         try? tokenStore.clear()
+        // A different account signing in afterward must never inherit the
+        // previous account's remembered ID (and thus its cached collection).
+        SpotifyAccountIdentifierStore.clear()
         state = .disconnected
     }
 
