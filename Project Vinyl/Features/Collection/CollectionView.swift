@@ -10,58 +10,76 @@ private enum CollectionFilter: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-/// The default destination: the user's album collection. Filtering,
-/// searching, and sorting are presented but not yet functional — wired up
-/// in Phase 03.
+/// Marker value pushed onto `CollectionView`'s navigation path to reach
+/// `ArtistSelectionView` — that screen takes no parameters of its own, so a
+/// plain marker (rather than threading real data through the path) is all
+/// `navigationDestination(for:)` needs to route to it.
+private struct ArtistSelectionRoute: Hashable {}
+
+/// The default destination: the user's album collection. Shows a small
+/// preview of the most recently released cached albums; browsing a
+/// specific artist's full discography happens in `ArtistSelectionView` /
+/// `ArtistAlbumsView`, pushed from here. Filtering/searching the landing
+/// page itself is presented but not yet functional, aside from the
+/// Artists chip.
 struct CollectionView: View {
     @Environment(SpotifyAuthManager.self) private var authManager
     @Environment(\.modelContext) private var modelContext
     @State private var viewModel: CollectionViewModel?
     @State private var selectedFilter: CollectionFilter = .artists
-    @State private var isAscending = true
+    @State private var path = NavigationPath()
 
     #if DEBUG
     @State private var showsDeveloperMenu = false
     #endif
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: VinylSpacing.xl) {
-                header
-                VinylSearchControl(placeholder: "Search your collection") {}
-                filterRow
-                albumsSection
+        NavigationStack(path: $path) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: VinylSpacing.xl) {
+                    header
+                    VinylSearchControl(placeholder: "Search your collection") {}
+                    filterRow
+                    albumsSection
+                }
+                .padding(.horizontal, VinylSpacing.xxl)
+                .padding(.top, VinylSpacing.xl)
+                .padding(.bottom, VinylSpacing.xxl)
             }
-            .padding(.horizontal, VinylSpacing.xxl)
-            .padding(.top, VinylSpacing.xl)
-            .padding(.bottom, VinylSpacing.xxl)
-        }
-        // `.background()` never affects this ScrollView's own layout or
-        // safe-area awareness — only the decorative fill behind it extends
-        // edge-to-edge. The header still starts below the status bar/
-        // Dynamic Island, and scrollable content still stops above the tab
-        // bar, because the ScrollView itself never ignores safe areas.
-        .background(VinylColor.background.ignoresSafeArea())
-        .refreshable {
-            await viewModel?.refreshAsync()
-        }
-        .task {
-            // Guarded so this only ever runs once per CollectionView
-            // lifetime — the view stays alive (hidden, not torn down) across
-            // tab switches, so its loaded state is naturally preserved.
-            if viewModel == nil {
-                let service = SpotifyService(client: SpotifyAPIClient(authManager: authManager))
-                let repository = CollectionRepository(modelContext: modelContext)
-                let model = CollectionViewModel(service: service, repository: repository)
-                viewModel = model
-                model.load()
+            // `.background()` never affects this ScrollView's own layout or
+            // safe-area awareness — only the decorative fill behind it extends
+            // edge-to-edge. The header still starts below the status bar/
+            // Dynamic Island, and scrollable content still stops above the tab
+            // bar, because the ScrollView itself never ignores safe areas.
+            .background(VinylColor.background.ignoresSafeArea())
+            .refreshable {
+                await viewModel?.refreshAsync()
+            }
+            .task {
+                // Guarded so this only ever runs once per CollectionView
+                // lifetime — the view stays alive (hidden, not torn down) across
+                // tab switches, so its loaded state is naturally preserved.
+                if viewModel == nil {
+                    let service = SpotifyService(client: SpotifyAPIClient(authManager: authManager))
+                    let repository = CollectionRepository(modelContext: modelContext)
+                    let model = CollectionViewModel(service: service, repository: repository)
+                    viewModel = model
+                    model.load()
+                }
+            }
+            #if DEBUG
+            .sheet(isPresented: $showsDeveloperMenu) {
+                DeveloperMenuView()
+            }
+            #endif
+            .toolbar(.hidden, for: .navigationBar)
+            .navigationDestination(for: ArtistSelectionRoute.self) { _ in
+                ArtistSelectionView(authManager: authManager, modelContext: modelContext)
+            }
+            .navigationDestination(for: CachedArtist.self) { artist in
+                ArtistAlbumsView(artist: artist, authManager: authManager, modelContext: modelContext)
             }
         }
-        #if DEBUG
-        .sheet(isPresented: $showsDeveloperMenu) {
-            DeveloperMenuView()
-        }
-        #endif
     }
 
     private var header: some View {
@@ -77,7 +95,9 @@ struct CollectionView: View {
         #endif
     }
 
-    /// All four chips always sit on a single equally-distributed row.
+    /// All four chips always sit on a single equally-distributed row. Only
+    /// "Artists" is wired up to anything yet — it pushes the artist
+    /// selection screen. The others remain presentational.
     private var filterRow: some View {
         HStack(spacing: VinylSpacing.md) {
             ForEach(CollectionFilter.allCases) { filter in
@@ -87,6 +107,9 @@ struct CollectionView: View {
                     fillsAvailableWidth: true
                 ) {
                     selectedFilter = filter
+                    if filter == .artists {
+                        path.append(ArtistSelectionRoute())
+                    }
                 }
             }
         }
@@ -95,27 +118,21 @@ struct CollectionView: View {
     private var albumsSection: some View {
         VStack(alignment: .leading, spacing: VinylSpacing.xl) {
             HStack {
-                VinylSectionLabel(title: "Albums from followed artists")
+                VinylSectionLabel(title: "Recently released")
                 Spacer()
-                if isFetchingMore {
+                if isLoading {
                     ProgressView()
                         .tint(VinylColor.accent)
                         .accessibilityLabel(Text("Loading albums"))
                 }
-                sortControl
             }
 
             albumsContent
         }
     }
 
-    private var isFetchingMore: Bool {
-        switch viewModel?.state {
-        case .initialLoading, .progressiveLoading:
-            return true
-        default:
-            return false
-        }
+    private var isLoading: Bool {
+        viewModel?.state == .initialLoading
     }
 
     @ViewBuilder
@@ -124,11 +141,11 @@ struct CollectionView: View {
         case .none, .initialLoading:
             EmptyView()
 
-        case .progressiveLoading(let albums), .loaded(let albums):
+        case .loaded(let albums):
             albumsGrid(albums)
 
         case .empty:
-            Text("No albums found yet. Follow some artists on Spotify to see their albums here.")
+            Text("No albums yet. Tap Artists to browse your followed artists and start building your collection.")
                 .vinylTypography(.body)
                 .foregroundStyle(VinylColor.secondaryText)
 
@@ -139,9 +156,21 @@ struct CollectionView: View {
                 }
                 errorBanner(message: message)
             }
+
+        case .rateLimited(let cooldownUntil, let albums):
+            VStack(alignment: .leading, spacing: VinylSpacing.lg) {
+                if !albums.isEmpty {
+                    albumsGrid(albums)
+                }
+                VinylRateLimitNotice(cooldownUntil: cooldownUntil) {
+                    viewModel?.retry()
+                }
+            }
         }
     }
 
+    /// The view model already caps and sorts this to the newest few
+    /// releases — rendered here exactly as given, two columns wide.
     private func albumsGrid(_ albums: [CollectionAlbum]) -> some View {
         LazyVGrid(
             columns: [
@@ -175,23 +204,6 @@ struct CollectionView: View {
             .foregroundStyle(VinylColor.accent)
             .frame(minHeight: VinylMetrics.minimumInteractiveTarget)
         }
-    }
-
-    private var sortControl: some View {
-        Button {
-            isAscending.toggle()
-        } label: {
-            HStack(spacing: VinylSpacing.xxs) {
-                Image(systemName: "arrow.up.arrow.down")
-                    .font(.system(size: VinylIconSize.sortIcon, weight: .semibold))
-                Text(isAscending ? "A–Z" : "Z–A")
-                    .vinylTypography(.metadata)
-            }
-            .foregroundStyle(VinylColor.secondaryText)
-            .frame(minHeight: VinylMetrics.minimumInteractiveTarget)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(Text(isAscending ? "Sorted A to Z" : "Sorted Z to A"))
     }
 }
 

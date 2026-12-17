@@ -1,6 +1,7 @@
 import Foundation
 import Observation
 import AuthenticationServices
+import os
 
 #if os(iOS) || os(visionOS)
 import UIKit
@@ -85,6 +86,8 @@ final class SpotifyAuthManager: NSObject {
     /// simultaneous refreshes against the same refresh token.
     private var refreshTask: Task<SpotifyTokens, Error>?
 
+    private let logger = Logger(subsystem: "com.projectvinyl.app", category: "SpotifyAuthManager")
+
     /// Runs once at launch: checks the Keychain, restores an existing
     /// session if the access token is still valid, refreshes it if expired,
     /// and otherwise leaves the app in a clean `.disconnected` state so the
@@ -93,6 +96,19 @@ final class SpotifyAuthManager: NSObject {
     /// `.initializing`) does anything.
     func restoreSession() async {
         guard state == .initializing else { return }
+
+        #if DEBUG
+        let perfStart = PerfLog.begin()
+        defer {
+            logger.debug("Session restoration: \(PerfLog.elapsedMilliseconds(since: perfStart), format: .fixed(precision: 1), privacy: .public)ms (end state: \(String(describing: self.state), privacy: .public))")
+        }
+        // `SpotifyRateLimitCoordinator` persists its cooldown deadline to
+        // UserDefaults, so it's already restored by the time this reads it
+        // — this just confirms that at launch for diagnostics purposes.
+        if let cooldownUntil = SpotifyRateLimitCoordinator.cooldownUntil {
+            logger.debug("Restored active Spotify rate-limit cooldown until \(cooldownUntil, privacy: .public) — Spotify API requests remain blocked until then.")
+        }
+        #endif
 
         guard let tokens = tokenStore.load() else {
             state = .disconnected

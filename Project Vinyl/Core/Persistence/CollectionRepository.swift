@@ -13,6 +13,13 @@ import os
 /// (`spotifyArtistID`/`spotifyAlbumID` scoped to `spotifyAccountID`), so
 /// repeated synchronization for the same account updates existing rows in
 /// place rather than inserting duplicates.
+///
+/// Verified: every caller (`CollectionViewModel`, `ArtistSelectionViewModel`,
+/// `ArtistAlbumsViewModel`) is itself `@MainActor`-isolated, and each
+/// constructs its own `CollectionRepository` wrapping the same
+/// `@Environment(\.modelContext)` instance — so `modelContext` is only ever
+/// touched on the main actor, never from a background thread or a
+/// `nonisolated` context, and never concurrently.
 @MainActor
 final class CollectionRepository {
     private let modelContext: ModelContext
@@ -61,11 +68,18 @@ final class CollectionRepository {
     }
 
     func fetchArtists(accountID: String) throws -> [CachedArtist] {
+        #if DEBUG
+        let perfStart = PerfLog.begin()
+        #endif
         let descriptor = FetchDescriptor<CachedArtist>(
             predicate: #Predicate { $0.spotifyAccountID == accountID },
             sortBy: [SortDescriptor(\.name)]
         )
-        return try modelContext.fetch(descriptor)
+        let results = try modelContext.fetch(descriptor)
+        #if DEBUG
+        logger.debug("SwiftData retrieval (CachedArtist by account): \(results.count, privacy: .public) rows in \(PerfLog.elapsedMilliseconds(since: perfStart), format: .fixed(precision: 1), privacy: .public)ms")
+        #endif
+        return results
     }
 
     func artistCount(accountID: String) throws -> Int {
@@ -126,11 +140,47 @@ final class CollectionRepository {
     }
 
     func fetchAlbums(accountID: String) throws -> [CachedAlbum] {
+        #if DEBUG
+        let perfStart = PerfLog.begin()
+        #endif
         let descriptor = FetchDescriptor<CachedAlbum>(
             predicate: #Predicate { $0.spotifyAccountID == accountID },
             sortBy: [SortDescriptor(\.title)]
         )
-        return try modelContext.fetch(descriptor)
+        let results = try modelContext.fetch(descriptor)
+        #if DEBUG
+        logger.debug("SwiftData retrieval (CachedAlbum by account): \(results.count, privacy: .public) rows in \(PerfLog.elapsedMilliseconds(since: perfStart), format: .fixed(precision: 1), privacy: .public)ms")
+        #endif
+        return results
+    }
+
+    /// Cached albums for a single artist within an account — used by the
+    /// artist discography screen so it never has to sort every cached
+    /// album for the whole account just to show one artist's.
+    ///
+    /// Deliberately does NOT push `artistIDs.contains(artistID)` into the
+    /// `#Predicate` itself: combining an array-membership check with the
+    /// `spotifyAccountID` equality clause crashed with `EXC_BAD_ACCESS`
+    /// inside `modelContext.fetch(descriptor)`. `artistIDs` is stored as an
+    /// archived `[String]` attribute, not a to-many relationship, and
+    /// SwiftData's predicate compiler mishandles pushing `.contains` on it
+    /// down to the SQLite translation layer alongside a compound `&&`.
+    /// Fetching by the indexed, scalar `spotifyAccountID` column only, then
+    /// filtering the (small, per-account) in-memory result, sidesteps the
+    /// crash entirely and is still fast at this cache's size.
+    func fetchAlbums(accountID: String, artistID: String) throws -> [CachedAlbum] {
+        #if DEBUG
+        let perfStart = PerfLog.begin()
+        #endif
+        let descriptor = FetchDescriptor<CachedAlbum>(
+            predicate: #Predicate { $0.spotifyAccountID == accountID }
+        )
+        let accountAlbums = try modelContext.fetch(descriptor)
+        let results = accountAlbums.filter { $0.artistIDs.contains(artistID) }
+        #if DEBUG
+        logger.debug("SwiftData retrieval (CachedAlbum by artist): \(results.count, privacy: .public) of \(accountAlbums.count, privacy: .public) account rows in \(PerfLog.elapsedMilliseconds(since: perfStart), format: .fixed(precision: 1), privacy: .public)ms")
+        #endif
+        return results
     }
 
     func albumCount(accountID: String) throws -> Int {

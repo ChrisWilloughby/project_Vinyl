@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Errors surfaced by `SpotifyAPIClient`, designed to be readable directly in
 /// a diagnostics UI rather than requiring log inspection.
@@ -8,7 +9,12 @@ enum SpotifyAPIError: LocalizedError {
     case transportError(underlying: Error)
     case decodingFailed(underlying: Error)
     case restricted(status: Int, url: String, reason: String?, message: String?)
-    case rateLimited(status: Int, url: String, retryAfterSeconds: Int?)
+    /// Spotify is actively rate-limiting this app (an HTTP 429 was just
+    /// received, or one was received recently enough that
+    /// `SpotifyRateLimitCoordinator` is still within its cooldown).
+    /// `cooldownUntil` is the absolute deadline, so UI built on this case
+    /// can recompute a live countdown rather than a snapshot string.
+    case rateLimitCooldown(cooldownUntil: Date)
     case httpError(status: Int, url: String, message: String?)
 
     var errorDescription: String? {
@@ -29,10 +35,11 @@ enum SpotifyAPIError: LocalizedError {
                 base = "Spotify restricted this request\(reason.map { " [\($0)]" } ?? "")\(message.map { ": \($0)" } ?? "")."
             }
             return "\(base)\nHTTP \(status) · \(url)"
-        case .rateLimited(let status, let url, let retryAfterSeconds):
-            let base = retryAfterSeconds.map { "Rate limited by Spotify. Retry after \($0)s." }
-                ?? "Rate limited by Spotify. Please retry shortly."
-            return "\(base)\nHTTP \(status) · \(url)"
+        case .rateLimitCooldown:
+            // Deliberately generic — call sites that need the countdown for
+            // display (e.g. `CollectionLoadState.rateLimited`) read
+            // `cooldownUntil` directly rather than this string.
+            return "Spotify is temporarily limiting requests. Please try again later."
         case .httpError(let status, let url, let message):
             return "Spotify API error\(message.map { ": \($0)" } ?? "").\nHTTP \(status) · \(url)"
         }
@@ -69,6 +76,12 @@ private struct SpotifyErrorEnvelope: Decodable {
 final class SpotifyAPIClient {
     private let authManager: SpotifyAuthManager
     private let session: URLSession
+    private let logger = Logger(subsystem: "com.projectvinyl.app", category: "SpotifyAPIClient")
+
+    /// Counts every HTTP request actually sent (including an internal 401
+    /// retry). DEBUG-only verification tooling elsewhere (e.g. collection
+    /// sync logging) reads this; it has no effect on behavior.
+    private(set) var requestCount = 0
 
     init(authManager: SpotifyAuthManager, session: URLSession = .shared) {
         self.authManager = authManager
@@ -137,6 +150,18 @@ final class SpotifyAPIClient {
         body: Data?,
         isRetry: Bool = false
     ) async throws -> Data? {
+        // Centralized gate: every request this client sends (including the
+        // internal 401 retry) passes through here, so an active cooldown
+        // blocks all of them before any network I/O or token refresh —
+        // never just the request that happened to trigger the 429.
+        if let cooldownUntil = SpotifyRateLimitCoordinator.cooldownUntil {
+            #if DEBUG
+            logger.debug("Prevented Spotify API request during rate-limit cooldown (active until \(cooldownUntil, privacy: .public)): \(sanitizedURLString(url), privacy: .public)")
+            #endif
+            throw SpotifyAPIError.rateLimitCooldown(cooldownUntil: cooldownUntil)
+        }
+
+        requestCount += 1
         let accessToken: String
         do {
             accessToken = try await authManager.validAccessToken(forceRefresh: isRetry)
@@ -181,8 +206,12 @@ final class SpotifyAPIClient {
                 message: envelope?.error.message
             )
         case 429:
-            let retryAfter = httpResponse.value(forHTTPHeaderField: "Retry-After").flatMap(Int.init)
-            throw SpotifyAPIError.rateLimited(status: httpResponse.statusCode, url: sanitizedURLString(url), retryAfterSeconds: retryAfter)
+            let retryAfter = httpResponse.value(forHTTPHeaderField: "Retry-After").flatMap(Int.init) ?? 60
+            let cooldownUntil = SpotifyRateLimitCoordinator.recordRateLimit(retryAfterSeconds: retryAfter)
+            #if DEBUG
+            logger.debug("Spotify returned HTTP 429 (Retry-After: \(retryAfter, privacy: .public)s) for \(sanitizedURLString(url), privacy: .public) — cooldown now active until \(cooldownUntil, privacy: .public).")
+            #endif
+            throw SpotifyAPIError.rateLimitCooldown(cooldownUntil: cooldownUntil)
         default:
             let envelope = try? JSONDecoder().decode(SpotifyErrorEnvelope.self, from: data)
             throw SpotifyAPIError.httpError(
