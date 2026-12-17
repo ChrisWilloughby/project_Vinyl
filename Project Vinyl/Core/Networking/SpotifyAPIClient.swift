@@ -9,6 +9,11 @@ enum SpotifyAPIError: LocalizedError {
     case transportError(underlying: Error)
     case decodingFailed(underlying: Error)
     case restricted(status: Int, url: String, reason: String?, message: String?)
+    /// Spotify returned `NO_ACTIVE_DEVICE`: the account has no Spotify
+    /// Connect device currently active, so a playback command has nowhere
+    /// to go. Recoverable by the user opening Spotify somewhere and
+    /// starting playback there first.
+    case noActiveDevice
     /// Spotify is actively rate-limiting this app (an HTTP 429 was just
     /// received, or one was received recently enough that
     /// `SpotifyRateLimitCoordinator` is still within its cooldown).
@@ -35,6 +40,8 @@ enum SpotifyAPIError: LocalizedError {
                 base = "Spotify restricted this request\(reason.map { " [\($0)]" } ?? "")\(message.map { ": \($0)" } ?? "")."
             }
             return "\(base)\nHTTP \(status) · \(url)"
+        case .noActiveDevice:
+            return "No active Spotify device was found."
         case .rateLimitCooldown:
             // Deliberately generic — call sites that need the countdown for
             // display (e.g. `CollectionLoadState.rateLimited`) read
@@ -203,6 +210,16 @@ final class SpotifyAPIClient {
                 status: httpResponse.statusCode,
                 url: sanitizedURLString(url),
                 reason: envelope?.error.reason,
+                message: envelope?.error.message
+            )
+        case 404:
+            let envelope = try? JSONDecoder().decode(SpotifyErrorEnvelope.self, from: data)
+            if envelope?.error.reason == "NO_ACTIVE_DEVICE" {
+                throw SpotifyAPIError.noActiveDevice
+            }
+            throw SpotifyAPIError.httpError(
+                status: httpResponse.statusCode,
+                url: sanitizedURLString(url),
                 message: envelope?.error.message
             )
         case 429:

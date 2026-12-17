@@ -13,6 +13,7 @@ enum VinylCacheStore {
     static let schema = Schema([
         CachedArtist.self,
         CachedAlbum.self,
+        CachedTrack.self,
         CollectionSyncMetadata.self,
     ])
 

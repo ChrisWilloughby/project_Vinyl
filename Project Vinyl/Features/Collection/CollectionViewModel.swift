@@ -17,6 +17,12 @@ struct CollectionAlbum: Identifiable, Equatable {
     /// sorting; display-facing code should use `releaseYear` instead.
     let releaseDate: String?
     let artworkURL: URL?
+    /// The SwiftData row this display model was mapped from — carried
+    /// along so album grids can navigate to the Album Sleeve screen with
+    /// the real cached record (full metadata, artist IDs) rather than
+    /// re-fetching it by `id`. `nil` only for the `init(album:)` path,
+    /// which has no cached row to reference.
+    let cachedAlbum: CachedAlbum?
 
     init(album: SpotifyAlbum) {
         id = album.id
@@ -25,6 +31,7 @@ struct CollectionAlbum: Identifiable, Equatable {
         releaseDate = album.releaseDate
         releaseYear = Self.year(from: album.releaseDate)
         artworkURL = album.images?.first.flatMap { URL(string: $0.url) }
+        cachedAlbum = nil
     }
 
     init(cached: CachedAlbum) {
@@ -38,6 +45,7 @@ struct CollectionAlbum: Identifiable, Equatable {
         // `artworkURL` is `nil` or the image fails to load — no extra
         // handling needed for offline/unreachable artwork.
         artworkURL = cached.artworkURLString.flatMap { URL(string: $0) }
+        cachedAlbum = cached
     }
 
     /// Sorts cached rows newest-release-first and maps them to display

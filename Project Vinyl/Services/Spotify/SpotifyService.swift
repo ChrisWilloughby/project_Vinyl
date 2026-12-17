@@ -102,8 +102,42 @@ final class SpotifyService {
         return allAlbums
     }
 
+    /// Spotify's album endpoint embeds only the first page of tracks (same
+    /// 50-per-page cap as other paging endpoints) — this follows the
+    /// embedded paging object's `next` link until every track has been
+    /// retrieved, so callers always get the complete, correctly-ordered
+    /// listing in one call. Returns the detail with `tracks.items`
+    /// replaced by the full accumulated listing.
     func fetchAlbumDetail(albumID: String) async throws -> SpotifyAlbumDetail {
-        try await client.get("albums/\(albumID)")
+        let detail: SpotifyAlbumDetail = try await client.get("albums/\(albumID)")
+        var allTracks = detail.tracks.items
+
+        // Defensive cap so a misbehaving `next` link can't loop forever.
+        var pagesFetched = 1
+        var nextURLString = detail.tracks.next
+        while let urlString = nextURLString, let nextURL = URL(string: urlString), pagesFetched < 50 {
+            let page: SpotifyPagingObject<SpotifyTrack> = try await client.get(absoluteURL: nextURL)
+            allTracks.append(contentsOf: page.items)
+            nextURLString = page.next
+            pagesFetched += 1
+        }
+
+        return SpotifyAlbumDetail(
+            id: detail.id,
+            name: detail.name,
+            releaseDate: detail.releaseDate,
+            releaseDatePrecision: detail.releaseDatePrecision,
+            totalTracks: detail.totalTracks,
+            images: detail.images,
+            artists: detail.artists,
+            tracks: SpotifyPagingObject(
+                limit: detail.tracks.limit,
+                next: nil,
+                previous: nil,
+                total: detail.tracks.total,
+                items: allTracks
+            )
+        )
     }
 
     func fetchAvailableDevices() async throws -> [SpotifyDevice] {
@@ -111,12 +145,35 @@ final class SpotifyService {
         return response.devices
     }
 
+    /// Starts playback of an album's full tracklist from its first track
+    /// (`offset.position: 0`), regardless of whatever shuffle/repeat state
+    /// the active device currently has.
     func startAlbumPlayback(albumURI: String, deviceID: String? = nil) async throws {
         var queryItems: [URLQueryItem] = []
         if let deviceID {
             queryItems.append(URLQueryItem(name: "device_id", value: deviceID))
         }
-        try await client.put("me/player/play", queryItems: queryItems, jsonBody: ["context_uri": albumURI])
+        try await client.put(
+            "me/player/play",
+            queryItems: queryItems,
+            jsonBody: ["context_uri": albumURI, "offset": ["position": 0]]
+        )
+    }
+
+    func setShuffle(_ enabled: Bool, deviceID: String? = nil) async throws {
+        var queryItems = [URLQueryItem(name: "state", value: enabled ? "true" : "false")]
+        if let deviceID {
+            queryItems.append(URLQueryItem(name: "device_id", value: deviceID))
+        }
+        try await client.put("me/player/shuffle", queryItems: queryItems)
+    }
+
+    func setRepeatMode(_ mode: SpotifyRepeatMode, deviceID: String? = nil) async throws {
+        var queryItems = [URLQueryItem(name: "state", value: mode.rawValue)]
+        if let deviceID {
+            queryItems.append(URLQueryItem(name: "device_id", value: deviceID))
+        }
+        try await client.put("me/player/repeat", queryItems: queryItems)
     }
 
     func fetchCurrentPlaybackState() async throws -> SpotifyPlaybackState? {

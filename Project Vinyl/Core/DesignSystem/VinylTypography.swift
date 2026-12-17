@@ -12,6 +12,7 @@ import AppKit
 enum VinylFont {
     case screenTitle
     case albumTitle
+    case trackTitle
     case body
     case filter
     case metadata
@@ -22,6 +23,7 @@ enum VinylFont {
         switch self {
         case .screenTitle: return 34
         case .albumTitle: return 15
+        case .trackTitle: return 16
         case .body: return 14
         case .filter: return 13
         case .metadata: return 12
@@ -34,6 +36,7 @@ enum VinylFont {
         switch self {
         case .screenTitle: return .bold
         case .albumTitle: return .semibold
+        case .trackTitle: return .medium
         case .body: return .regular
         case .filter: return .semibold
         case .metadata: return .regular

@@ -44,7 +44,10 @@ struct CollectionView: View {
                 }
                 .padding(.horizontal, VinylSpacing.xxl)
                 .padding(.top, VinylSpacing.xl)
-                .padding(.bottom, VinylSpacing.xxl)
+                // Extra clearance (beyond the usual bottom content padding) so
+                // the last row can scroll completely clear of the persistent
+                // bottom navigation bar, which overlays this screen's content.
+                .padding(.bottom, VinylSpacing.xxl + 80)
             }
             // `.background()` never affects this ScrollView's own layout or
             // safe-area awareness — only the decorative fill behind it extends
@@ -78,6 +81,9 @@ struct CollectionView: View {
             }
             .navigationDestination(for: CachedArtist.self) { artist in
                 ArtistAlbumsView(artist: artist, authManager: authManager, modelContext: modelContext)
+            }
+            .navigationDestination(for: CachedAlbum.self) { album in
+                AlbumSleeveView(album: album, authManager: authManager, modelContext: modelContext)
             }
         }
     }
@@ -180,13 +186,28 @@ struct CollectionView: View {
             spacing: VinylSpacing.lg
         ) {
             ForEach(albums) { album in
-                VinylAlbumCard(
-                    artworkURL: album.artworkURL,
-                    title: album.title,
-                    artistName: album.artistName,
-                    releaseYear: album.releaseYear
-                )
+                albumCard(album)
             }
+        }
+    }
+
+    /// Wraps the card in a `NavigationLink` to the Album Sleeve screen
+    /// whenever a cached backing record is available (true for every
+    /// album actually rendered here today — see `CollectionAlbum.cachedAlbum`).
+    @ViewBuilder
+    private func albumCard(_ album: CollectionAlbum) -> some View {
+        let card = VinylAlbumCard(
+            artworkURL: album.artworkURL,
+            title: album.title,
+            artistName: album.artistName,
+            releaseYear: album.releaseYear
+        )
+
+        if let cachedAlbum = album.cachedAlbum {
+            NavigationLink(value: cachedAlbum) { card }
+                .buttonStyle(.plain)
+        } else {
+            card
         }
     }
 

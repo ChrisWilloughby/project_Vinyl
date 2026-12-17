@@ -13,6 +13,12 @@ enum VinylColor {
 
     /// Faint accent-tinted border for low-emphasis separation (cards, chips, panels).
     static let subtleBorder = accent.opacity(0.32)
+
+    /// Near-black charcoal used for the Album Sleeve's reverse side —
+    /// deliberately independent of `surface` (and of any Spotify artwork)
+    /// so that panel can never be mistaken for a treatment of the
+    /// artwork itself.
+    static let reverseSleeveSurface = Color(vinylHex: 0x141414)
 }
 
 private extension Color {

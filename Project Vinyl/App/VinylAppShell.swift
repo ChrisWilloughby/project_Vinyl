@@ -32,9 +32,15 @@ private enum VinylDestination: String, CaseIterable {
 /// state — scroll position, filter selection, in-progress search — survives
 /// switching tabs.
 struct VinylAppShell: View {
-    @State private var selection = VinylDestination.collection.rawValue
+    // Lifted out to `VinylTabSelection` (shared via `.environment()`) rather
+    // than owned locally, so a screen nested inside one tab's own navigation
+    // stack — e.g. the Album Sleeve, after starting playback — can switch
+    // the active tab itself.
+    @Environment(VinylTabSelection.self) private var tabSelection
 
     var body: some View {
+        @Bindable var tabSelection = tabSelection
+
         ZStack {
             destinationView(.collection)
             destinationView(.discover)
@@ -47,14 +53,14 @@ struct VinylAppShell: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VinylTabBar(
                 items: VinylDestination.allCases.map(\.tabBarItem),
-                selection: $selection
+                selection: $tabSelection.selection
             )
         }
     }
 
     @ViewBuilder
     private func destinationView(_ destination: VinylDestination) -> some View {
-        let isActive = selection == destination.rawValue
+        let isActive = tabSelection.selection == destination.rawValue
 
         Group {
             switch destination {
@@ -70,6 +76,17 @@ struct VinylAppShell: View {
 }
 
 #Preview {
+    let authManager = SpotifyAuthManager()
+    #if canImport(SpotifyiOS)
+    let appRemoteManager = SpotifyAppRemoteManager()
+    #endif
     VinylAppShell()
-        .environment(SpotifyAuthManager())
+        .environment(authManager)
+        .environment(VinylTabSelection())
+        #if canImport(SpotifyiOS)
+        .environment(PlaybackManager(authManager: authManager, appRemoteManager: appRemoteManager))
+        .environment(appRemoteManager)
+        #else
+        .environment(PlaybackManager(authManager: authManager))
+        #endif
 }

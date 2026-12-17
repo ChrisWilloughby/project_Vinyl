@@ -38,6 +38,21 @@ final class CachedAlbum {
     var totalTracks: Int?
     var albumType: String?
 
+    /// Sum of every cached track's `durationMs`, computed and stored
+    /// whenever the complete track listing is fetched. `nil` until then —
+    /// never estimated or invented from `totalTracks` alone.
+    var totalDurationMs: Int?
+
+    /// When this album's *complete* details (full paginated track
+    /// listing, authoritative release date, total duration) were last
+    /// successfully retrieved from the album-details endpoint. `nil`
+    /// means only the lightweight fields from the followed-artist
+    /// discography listing are known — this is what distinguishes a
+    /// "complete" cached album from a merely "listed" one, and what lets
+    /// the Album Sleeve screen skip a redundant details request once it's
+    /// been fetched at least once.
+    var detailsLastSynchronizedAt: Date?
+
     /// When this record was last refreshed from the Spotify API — used to
     /// decide whether the cached copy is still fresh or needs revalidation.
     var lastSynchronizedAt: Date
@@ -54,6 +69,8 @@ final class CachedAlbum {
         artworkURLString: String? = nil,
         totalTracks: Int? = nil,
         albumType: String? = nil,
+        totalDurationMs: Int? = nil,
+        detailsLastSynchronizedAt: Date? = nil,
         lastSynchronizedAt: Date = .now
     ) {
         self.spotifyAlbumID = spotifyAlbumID
@@ -67,6 +84,8 @@ final class CachedAlbum {
         self.artworkURLString = artworkURLString
         self.totalTracks = totalTracks
         self.albumType = albumType
+        self.totalDurationMs = totalDurationMs
+        self.detailsLastSynchronizedAt = detailsLastSynchronizedAt
         self.lastSynchronizedAt = lastSynchronizedAt
     }
 }

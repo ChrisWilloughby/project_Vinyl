@@ -89,12 +89,15 @@ struct SpotifyAlbum: Decodable {
 struct SpotifyTrack: Decodable {
     let id: String
     let name: String
+    let uri: String
+    let discNumber: Int
     let trackNumber: Int
     let durationMs: Int
     let artists: [SpotifySimplifiedArtist]
 
     enum CodingKeys: String, CodingKey {
-        case id, name, artists
+        case id, name, uri, artists
+        case discNumber = "disc_number"
         case trackNumber = "track_number"
         case durationMs = "duration_ms"
     }
@@ -104,6 +107,7 @@ struct SpotifyAlbumDetail: Decodable {
     let id: String
     let name: String
     let releaseDate: String?
+    let releaseDatePrecision: String?
     let totalTracks: Int?
     let images: [SpotifyImage]?
     let artists: [SpotifySimplifiedArtist]?
@@ -112,6 +116,7 @@ struct SpotifyAlbumDetail: Decodable {
     enum CodingKeys: String, CodingKey {
         case id, name, images, artists, tracks
         case releaseDate = "release_date"
+        case releaseDatePrecision = "release_date_precision"
         case totalTracks = "total_tracks"
     }
 }
@@ -145,6 +150,14 @@ struct SpotifyPlaybackItem: Decodable {
         case id, name
         case durationMs = "duration_ms"
     }
+}
+
+/// Spotify's supported values for `PUT /me/player/repeat`'s `state` query
+/// parameter.
+enum SpotifyRepeatMode: String {
+    case off
+    case track
+    case context
 }
 
 struct SpotifyPlaybackState: Decodable {

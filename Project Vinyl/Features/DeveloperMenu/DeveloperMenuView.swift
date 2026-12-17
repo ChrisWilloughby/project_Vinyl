@@ -11,6 +11,11 @@ struct DeveloperMenuView: View {
                 NavigationLink("Spotify Diagnostics") {
                     DiagnosticsView()
                 }
+                #if canImport(SpotifyiOS)
+                NavigationLink("Spotify App Remote PoC") {
+                    SpotifyAppRemoteDiagnosticsView()
+                }
+                #endif
                 NavigationLink("Design System Preview") {
                     DesignSystemPreviewView()
                 }
@@ -23,5 +28,8 @@ struct DeveloperMenuView: View {
 #Preview {
     DeveloperMenuView()
         .environment(SpotifyAuthManager())
+        #if canImport(SpotifyiOS)
+        .environment(SpotifyAppRemoteManager())
+        #endif
 }
 #endif

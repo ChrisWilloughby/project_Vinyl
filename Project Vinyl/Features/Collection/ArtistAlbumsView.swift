@@ -20,7 +20,10 @@ struct ArtistAlbumsView: View {
             }
             .padding(.horizontal, VinylSpacing.xxl)
             .padding(.top, VinylSpacing.xl)
-            .padding(.bottom, VinylSpacing.xxl)
+            // Extra clearance (beyond the usual bottom content padding) so
+            // the last row can scroll completely clear of the persistent
+            // bottom navigation bar, which overlays this screen's content.
+            .padding(.bottom, VinylSpacing.xxl + 80)
         }
         .background(VinylColor.background.ignoresSafeArea())
         .toolbar(.hidden, for: .navigationBar)
@@ -94,13 +97,28 @@ struct ArtistAlbumsView: View {
             spacing: VinylSpacing.lg
         ) {
             ForEach(albums) { album in
-                VinylAlbumCard(
-                    artworkURL: album.artworkURL,
-                    title: album.title,
-                    artistName: album.artistName,
-                    releaseYear: album.releaseYear
-                )
+                albumCard(album)
             }
+        }
+    }
+
+    /// Wraps the card in a `NavigationLink` to the Album Sleeve screen
+    /// whenever a cached backing record is available (true for every
+    /// album actually rendered here today — see `CollectionAlbum.cachedAlbum`).
+    @ViewBuilder
+    private func albumCard(_ album: CollectionAlbum) -> some View {
+        let card = VinylAlbumCard(
+            artworkURL: album.artworkURL,
+            title: album.title,
+            artistName: album.artistName,
+            releaseYear: album.releaseYear
+        )
+
+        if let cachedAlbum = album.cachedAlbum {
+            NavigationLink(value: cachedAlbum) { card }
+                .buttonStyle(.plain)
+        } else {
+            card
         }
     }
 
