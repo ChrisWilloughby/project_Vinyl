@@ -1,20 +1,16 @@
 import SwiftUI
 
-/// Minimal Now Playing destination for this phase: reflects live playback
-/// state, with no track-level controls or complete Now Playing interface
-/// yet — those arrive in a later phase.
+/// Minimal Now Playing destination for this phase: reflects
+/// `PlaybackManager`'s own confirmed state, with no track-level controls or
+/// continuous playback polling yet — those arrive in a later phase.
 ///
-/// On iOS, this reads directly from the shared `SpotifyAppRemoteManager`'s
-/// player-state subscription — the primary, continuously-updating source of
-/// truth for what Spotify is actually doing, independent of whatever
-/// triggered playback. On other platforms this app target also runs on
-/// (where the App Remote SDK isn't available), it falls back to
-/// `PlaybackManager`'s one-shot Web API confirmation.
+/// Phase 04B.1h: reads `PlaybackManager.status` directly rather than
+/// `SpotifyAppRemoteManager`'s live player-state subscription — the Web API
+/// is now the primary playback transport (App Remote is only a no-device
+/// fallback), so `PlaybackManager` is the one source of truth that's
+/// accurate regardless of which transport actually confirmed playback.
 struct NowPlayingView: View {
     @Environment(PlaybackManager.self) private var playbackManager
-    #if canImport(SpotifyiOS)
-    @Environment(SpotifyAppRemoteManager.self) private var appRemoteManager
-    #endif
 
     var body: some View {
         VStack(spacing: VinylSpacing.lg) {
@@ -33,56 +29,32 @@ struct NowPlayingView: View {
 
     @ViewBuilder
     private var content: some View {
-        #if canImport(SpotifyiOS)
-        if case .confirmed(let snapshot) = appRemoteManager.playbackStatus {
-            confirmedContent(
-                albumTitle: snapshot.contextTitle,
-                artistName: snapshot.artistName,
-                statusText: snapshot.isPaused ? "Paused on Spotify" : "Playing on Spotify"
-            )
-        } else {
-            placeholderContent
-        }
-        #else
         if case .confirmed(let info) = playbackManager.status {
-            confirmedContent(
-                albumTitle: info.albumTitle,
-                artistName: info.artistName,
-                statusText: "Confirmed playing on Spotify"
-            )
+            VStack(spacing: VinylSpacing.sm) {
+                Text(info.albumTitle)
+                    .vinylTypography(.screenTitle)
+                    .foregroundStyle(VinylColor.primaryText)
+                    .multilineTextAlignment(.center)
+
+                Text(info.artistName)
+                    .vinylTypography(.body)
+                    .foregroundStyle(VinylColor.secondaryText)
+
+                Text("Confirmed playing on Spotify")
+                    .vinylTypography(.metadata)
+                    .foregroundStyle(VinylColor.accent)
+            }
         } else {
-            placeholderContent
-        }
-        #endif
-    }
+            VStack(spacing: VinylSpacing.sm) {
+                Text("Nothing Playing")
+                    .vinylTypography(.screenTitle)
+                    .foregroundStyle(VinylColor.primaryText)
 
-    private func confirmedContent(albumTitle: String, artistName: String, statusText: String) -> some View {
-        VStack(spacing: VinylSpacing.sm) {
-            Text(albumTitle)
-                .vinylTypography(.screenTitle)
-                .foregroundStyle(VinylColor.primaryText)
-                .multilineTextAlignment(.center)
-
-            Text(artistName)
-                .vinylTypography(.body)
-                .foregroundStyle(VinylColor.secondaryText)
-
-            Text(statusText)
-                .vinylTypography(.metadata)
-                .foregroundStyle(VinylColor.accent)
-        }
-    }
-
-    private var placeholderContent: some View {
-        VStack(spacing: VinylSpacing.sm) {
-            Text("Nothing Playing")
-                .vinylTypography(.screenTitle)
-                .foregroundStyle(VinylColor.primaryText)
-
-            Text("Playback controls and the current album will appear here.")
-                .vinylTypography(.body)
-                .foregroundStyle(VinylColor.secondaryText)
-                .multilineTextAlignment(.center)
+                Text("Playback controls and the current album will appear here.")
+                    .vinylTypography(.body)
+                    .foregroundStyle(VinylColor.secondaryText)
+                    .multilineTextAlignment(.center)
+            }
         }
     }
 }
@@ -90,15 +62,11 @@ struct NowPlayingView: View {
 #Preview {
     let authManager = SpotifyAuthManager()
     #if canImport(SpotifyiOS)
-    let appRemoteManager = SpotifyAppRemoteManager()
-    let playbackManager = PlaybackManager(authManager: authManager, appRemoteManager: appRemoteManager)
+    let playbackManager = PlaybackManager(authManager: authManager, appRemoteManager: SpotifyAppRemoteManager())
     #else
     let playbackManager = PlaybackManager(authManager: authManager)
     #endif
 
     NowPlayingView()
         .environment(playbackManager)
-        #if canImport(SpotifyiOS)
-        .environment(appRemoteManager)
-        #endif
 }

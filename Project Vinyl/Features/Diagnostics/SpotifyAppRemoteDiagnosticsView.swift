@@ -9,20 +9,43 @@ import SwiftData
 /// production transport's state, separate from `DiagnosticsView`'s existing
 /// Web API tests. See `docs/spotify-app-remote-feasibility.md` for the
 /// original investigation.
+///
+/// Phase 04B.1g adds three independent, isolated transport tests (direct
+/// App Remote play, silent-reconnect-only, and Web API play) alongside the
+/// original full-activation test — each exercises exactly one path with no
+/// fallback to another, so a physical-device tester can tell precisely
+/// which transport is or isn't working without ever triggering a visible
+/// Spotify handoff by accident.
 struct SpotifyAppRemoteDiagnosticsView: View {
     @Environment(SpotifyAppRemoteManager.self) private var appRemoteManager
+    @Environment(SpotifyAuthManager.self) private var authManager
     @Query(sort: \CachedAlbum.title) private var cachedAlbums: [CachedAlbum]
 
     @State private var albumURI = ""
     @State private var selectedAlbum: CachedAlbum?
 
+    @State private var isRunningDirectPlay = false
+    @State private var directPlayResultText: String?
+
+    @State private var isRunningSilentReconnect = false
+    @State private var silentReconnectResultText: String?
+
+    @State private var isRunningWebAPIPlay = false
+    @State private var webAPIResultText: String?
+
+    private var webAPIService: SpotifyService {
+        SpotifyService(client: SpotifyAPIClient(authManager: authManager))
+    }
+
     var body: some View {
         Form {
             statusSection
             albumInputSection
+            independentTransportSection
+            fullActivationSection
             playbackSection
         }
-        .navigationTitle("App Remote PoC")
+        .navigationTitle("App Remote Diagnostics")
     }
 
     // MARK: - Status
@@ -42,6 +65,18 @@ struct SpotifyAppRemoteDiagnosticsView: View {
                 Text(connectionStatusText)
                     .foregroundStyle(connectionStatusColor)
             }
+
+            HStack {
+                Text("Access Token")
+                Spacer()
+                // Presence only — the diagnostic screen never displays the
+                // token's value.
+                Text(appRemoteManager.hasAccessToken ? "Present" : "None")
+                    .foregroundStyle(appRemoteManager.hasAccessToken ? .green : .secondary)
+            }
+
+            LabeledContent("Last Event", value: appRemoteManager.lastConnectionEvent ?? "—")
+                .font(.footnote)
 
             if let errorMessage = connectionErrorMessage {
                 Text(errorMessage)
@@ -100,13 +135,122 @@ struct SpotifyAppRemoteDiagnosticsView: View {
                 #if os(iOS)
                 .textInputAutocapitalization(.never)
                 #endif
+        }
+    }
 
-            Button("Play Album (Test)") {
+    // MARK: - Independent transport tests (Phase 04B.1g)
+
+    /// Each action here exercises exactly one transport path with no
+    /// fallback — none of them may open Spotify on their own.
+    private var independentTransportSection: some View {
+        Section {
+            VStack(alignment: .leading, spacing: 4) {
+                Button("App Remote: Direct Play (No Fallback)") {
+                    runDirectPlay()
+                }
+                .disabled(albumURI.isEmpty || isRunningDirectPlay || appRemoteManager.isActivating)
+                if let directPlayResultText {
+                    Text(directPlayResultText)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Button("App Remote: Silent Reconnect Only") {
+                    runSilentReconnect()
+                }
+                .disabled(isRunningSilentReconnect)
+                if let silentReconnectResultText {
+                    Text(silentReconnectResultText)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Button("Web API: Play on Active Device") {
+                    runWebAPIPlay()
+                }
+                .disabled(albumURI.isEmpty || isRunningWebAPIPlay)
+                if let webAPIResultText {
+                    Text(webAPIResultText)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        } header: {
+            Text("Independent Transport Tests")
+        } footer: {
+            Text("Each test exercises exactly one path and never falls back to another — none of these can open Spotify on their own.")
+        }
+    }
+
+    private func runDirectPlay() {
+        isRunningDirectPlay = true
+        directPlayResultText = nil
+        Task {
+            let result = await appRemoteManager.diagnosticDirectPlay(uri: albumURI)
+            directPlayResultText = describe(result)
+            isRunningDirectPlay = false
+        }
+    }
+
+    private func runSilentReconnect() {
+        isRunningSilentReconnect = true
+        silentReconnectResultText = nil
+        Task {
+            let (connected, elapsedMilliseconds) = await appRemoteManager.diagnosticSilentReconnect()
+            silentReconnectResultText = "\(connected ? "Connected" : "Not connected") in \(String(format: "%.0f", elapsedMilliseconds))ms"
+            isRunningSilentReconnect = false
+        }
+    }
+
+    private func runWebAPIPlay() {
+        isRunningWebAPIPlay = true
+        webAPIResultText = nil
+        Task {
+            do {
+                try await webAPIService.startAlbumPlayback(albumURI: albumURI)
+                webAPIResultText = "Play command sent to the active device."
+            } catch {
+                webAPIResultText = "Failed: \(error.localizedDescription)"
+            }
+            isRunningWebAPIPlay = false
+        }
+    }
+
+    private func describe(_ result: SpotifyAppRemoteActivationResult) -> String {
+        switch result {
+        case .confirmed(let snapshot):
+            return "Confirmed: \(snapshot.trackName)"
+        case .spotifyNotInstalled:
+            return "Spotify isn't installed."
+        case .authorizationFailed(let message):
+            return "Authorization failed: \(message)"
+        case .connectionUnavailable(let message):
+            return "Connection unavailable: \(message)"
+        case .activationFailed(let message):
+            return "Activation failed: \(message)"
+        case .confirmationPending:
+            return "Still waiting for confirmation (timed out, but still tracked)."
+        case .alreadyInFlight:
+            return "Already running — ignored."
+        }
+    }
+
+    // MARK: - Full activation (existing test, retained)
+
+    private var fullActivationSection: some View {
+        Section {
+            Button("Full Activation (may open Spotify)") {
                 Task {
                     await appRemoteManager.playAlbum(uri: albumURI)
                 }
             }
             .disabled(albumURI.isEmpty || appRemoteManager.isActivating)
+        } footer: {
+            Text("Exercises the exact production path: reuses or silently reconnects an existing connection when possible, and only falls back to a visible Spotify handoff when direct connection truly isn't available.")
         }
     }
 
@@ -122,8 +266,9 @@ struct SpotifyAppRemoteDiagnosticsView: View {
             }
 
             if let snapshot = confirmedSnapshot {
-                LabeledContent("Context", value: "\(snapshot.contextTitle) (\(snapshot.contextURI))")
-                LabeledContent("Track", value: "\(snapshot.trackName) (\(snapshot.trackURI))")
+                LabeledContent("Context URI", value: snapshot.contextURI)
+                LabeledContent("Track's Album URI", value: snapshot.albumURI)
+                LabeledContent("Track", value: snapshot.trackName)
             }
 
             if let errorMessage = playbackErrorMessage {
@@ -172,6 +317,7 @@ struct SpotifyAppRemoteDiagnosticsView: View {
         SpotifyAppRemoteDiagnosticsView()
     }
     .environment(SpotifyAppRemoteManager())
+    .environment(SpotifyAuthManager())
     .modelContainer(for: [CachedAlbum.self], inMemory: true)
 }
 #endif

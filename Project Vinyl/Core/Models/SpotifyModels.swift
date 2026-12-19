@@ -160,14 +160,24 @@ enum SpotifyRepeatMode: String {
     case context
 }
 
+/// The playback context Spotify reports alongside player state (e.g. the
+/// album, playlist, or artist currently being played from) — `uri` is what
+/// `PlaybackManager` compares against a requested album URI to verify
+/// *which* album is actually playing, not just that something is.
+struct SpotifyPlaybackContext: Decodable {
+    let uri: String
+    let type: String?
+}
+
 struct SpotifyPlaybackState: Decodable {
     let isPlaying: Bool
     let progressMs: Int?
     let item: SpotifyPlaybackItem?
     let device: SpotifyDevice?
+    let context: SpotifyPlaybackContext?
 
     enum CodingKeys: String, CodingKey {
-        case item, device
+        case item, device, context
         case isPlaying = "is_playing"
         case progressMs = "progress_ms"
     }

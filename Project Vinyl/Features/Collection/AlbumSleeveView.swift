@@ -16,11 +16,14 @@ struct AlbumSleeveView: View {
 
     @State private var viewModel: AlbumSleeveViewModel?
     @State private var isFlipped = false
-    // Tracks only whether *this screen's own* playback request is the one
-    // currently in flight/just resolved — so a `playbackManager.status`
-    // change caused by some other screen never triggers this screen's own
-    // navigate-to-Now-Playing or error alert.
-    @State private var isAwaitingOwnPlaybackResult = false
+    // Identifies *this screen's own* playback request — so a
+    // `playbackManager.status` change caused by some other screen, or by a
+    // newer request this same screen has since started, never triggers a
+    // stale navigate-to-Now-Playing. Unlike a one-shot "am I still
+    // watching" flag, this is never cleared on error/timeout — a delayed
+    // confirmation for the same request is still honored if it arrives
+    // later while the user is still browsing (see the `onChange` below).
+    @State private var trackedRequestID: PlaybackRequestID?
     @Environment(\.dismiss) private var dismiss
     @Environment(PlaybackManager.self) private var playbackManager
     @Environment(VinylTabSelection.self) private var tabSelection
@@ -70,19 +73,21 @@ struct AlbumSleeveView: View {
             isFlipped = false
         }
         .onChange(of: playbackManager.status) { _, newStatus in
-            guard isAwaitingOwnPlaybackResult else { return }
-            switch newStatus {
-            case .confirmed:
-                isAwaitingOwnPlaybackResult = false
-                tabSelection.selection = "nowPlaying"
-            case .noActiveDevice, .rateLimited, .error:
-                isAwaitingOwnPlaybackResult = false
-            case .idle, .starting:
-                break
-            }
+            // Only react if this status change belongs to *this screen's*
+            // most recent request — a newer request (from this screen or
+            // another) always wins by simply replacing `trackedRequestID`.
+            guard let trackedRequestID, playbackManager.currentRequestID == trackedRequestID else { return }
+            // Deliberately the only case handled: `.unconfirmed` must never
+            // permanently discard the request (a late `.confirmed` for the
+            // same ID can still arrive and navigate), and browsing away
+            // from this screen stops it from reacting at all, since the
+            // view — and this `onChange` — no longer exists.
+            guard case .confirmed = newStatus else { return }
+            self.trackedRequestID = nil
+            tabSelection.selection = "nowPlaying"
         }
         .alert(
-            "Couldn't Start Playback",
+            playbackAlertTitle,
             isPresented: Binding(
                 get: { playbackAlertMessage != nil },
                 set: { isPresented in
@@ -97,6 +102,17 @@ struct AlbumSleeveView: View {
         }
     }
 
+    /// "Still Starting Playback" for an unconfirmed-but-not-rejected
+    /// request (per Phase 04B.1f: an unconfirmed request must never read
+    /// as a definitive failure), the harder "Couldn't Start Playback" for
+    /// every other recoverable condition.
+    private var playbackAlertTitle: String {
+        if case .unconfirmed = playbackManager.status {
+            return "Still Starting Playback"
+        }
+        return "Couldn't Start Playback"
+    }
+
     /// Friendly, user-facing copy for whatever went wrong starting
     /// playback — never the raw API error or endpoint URL. `nil` while
     /// idle, starting, or after playback has been confirmed.
@@ -106,7 +122,11 @@ struct AlbumSleeveView: View {
             return "Open Spotify and start playback on a device, then try again."
         case .rateLimited:
             return "Spotify is temporarily limiting requests. Please wait a moment and try again."
-        case .error(let message):
+        case .rejected(let message):
+            return message
+        case .connectionUnavailable(let message):
+            return message
+        case .unconfirmed(let message):
             return message
         case .idle, .starting, .confirmed:
             return nil
@@ -114,11 +134,12 @@ struct AlbumSleeveView: View {
     }
 
     private func playAlbum() {
-        isAwaitingOwnPlaybackResult = true
-        playbackManager.playAlbum(
+        let expectedTrackURIs = viewModel?.tracks.map(\.trackURI) ?? []
+        trackedRequestID = playbackManager.playAlbum(
             uri: album.albumURI,
             title: viewModel?.title ?? album.title,
-            artistName: viewModel?.artistName ?? (album.artistNames.first ?? "Unknown Artist")
+            artistName: viewModel?.artistName ?? (album.artistNames.first ?? "Unknown Artist"),
+            expectedTrackURIs: expectedTrackURIs
         )
     }
 
