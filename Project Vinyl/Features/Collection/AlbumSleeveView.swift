@@ -1,5 +1,6 @@
 import SwiftUI
 import SwiftData
+import os
 
 /// Dedicated Album Sleeve screen, reached by tapping an album on the
 /// Collection landing page or in an artist's discography. Shows the
@@ -27,6 +28,7 @@ struct AlbumSleeveView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(PlaybackManager.self) private var playbackManager
     @Environment(VinylTabSelection.self) private var tabSelection
+    private let logger = Logger(subsystem: "com.projectvinyl.app", category: "AlbumSleeveView")
 
     var body: some View {
         ScrollView {
@@ -75,16 +77,27 @@ struct AlbumSleeveView: View {
         .onChange(of: playbackManager.status) { _, newStatus in
             // Only react if this status change belongs to *this screen's*
             // most recent request — a newer request (from this screen or
-            // another) always wins by simply replacing `trackedRequestID`.
-            guard let trackedRequestID, playbackManager.currentRequestID == trackedRequestID else { return }
-            // Deliberately the only case handled: `.unconfirmed` must never
-            // permanently discard the request (a late `.confirmed` for the
-            // same ID can still arrive and navigate), and browsing away
-            // from this screen stops it from reacting at all, since the
-            // view — and this `onChange` — no longer exists.
-            guard case .confirmed = newStatus else { return }
-            self.trackedRequestID = nil
-            tabSelection.selection = "nowPlaying"
+            // another) always wins by simply replacing `trackedRequestID`,
+            // and browsing away from this screen entirely stops it from
+            // reacting at all, since the view — and this `onChange` —
+            // no longer exists. This same check gates the alert below, so
+            // a delayed result for a request the user has moved on from
+            // can never pop up and interrupt unrelated browsing.
+            guard isShowingOwnRequestResult else {
+                logger.debug("Warning presentation decision: suppressed — status change belongs to a different or superseded request.")
+                return
+            }
+            if case .confirmed = newStatus {
+                logger.debug("Navigation decision: navigating to Now Playing for request \(trackedRequestID?.description ?? "?", privacy: .public).")
+                self.trackedRequestID = nil
+                tabSelection.selection = "nowPlaying"
+            } else {
+                // Deliberately the only other outcome handled here —
+                // `.unconfirmed`/`.rejected`/etc. never permanently discard
+                // the request (a late `.confirmed` for the same ID can
+                // still arrive and navigate).
+                logger.debug("Warning presentation decision: showing for request \(trackedRequestID?.description ?? "?", privacy: .public) — status: \(String(describing: newStatus), privacy: .public).")
+            }
         }
         .alert(
             playbackAlertTitle,
@@ -102,6 +115,16 @@ struct AlbumSleeveView: View {
         }
     }
 
+    /// Whether `playbackManager`'s current status still belongs to the
+    /// request *this screen* most recently made — `false` once a newer
+    /// request (from here or elsewhere) has superseded it. Shared by the
+    /// navigation `onChange` above and the alert below, so a stale/delayed
+    /// result can never trigger either one once the user has moved on.
+    private var isShowingOwnRequestResult: Bool {
+        guard let trackedRequestID else { return false }
+        return playbackManager.currentRequestID == trackedRequestID
+    }
+
     /// "Still Starting Playback" for an unconfirmed-but-not-rejected
     /// request (per Phase 04B.1f: an unconfirmed request must never read
     /// as a definitive failure), the harder "Couldn't Start Playback" for
@@ -115,8 +138,11 @@ struct AlbumSleeveView: View {
 
     /// Friendly, user-facing copy for whatever went wrong starting
     /// playback — never the raw API error or endpoint URL. `nil` while
-    /// idle, starting, or after playback has been confirmed.
+    /// idle, starting, after playback has been confirmed, or whenever the
+    /// current status belongs to a request this screen didn't make (or no
+    /// longer cares about) — see `isShowingOwnRequestResult`.
     private var playbackAlertMessage: String? {
+        guard isShowingOwnRequestResult else { return nil }
         switch playbackManager.status {
         case .noActiveDevice:
             return "Open Spotify and start playback on a device, then try again."

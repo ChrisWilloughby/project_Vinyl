@@ -103,3 +103,53 @@ func webAPIConfirmsPlayback(isPlaying: Bool, contextURI: String?, requestedAlbum
     guard isPlaying, let contextURI else { return false }
     return normalizedSpotifyURI(contextURI) == normalizedSpotifyURI(requestedAlbumURI)
 }
+
+// MARK: - Playback confirmation unification (Phase 04B.1i)
+
+/// Whether a late-arriving result should still be applied to `status`, or
+/// ignored because a *different* confirmation source already confirmed the
+/// same request first — e.g. independent Web API confirmation succeeding
+/// before App Remote's own (slower, less reliable) activation result comes
+/// back. A confirmed status is never downgraded by a later, less-certain
+/// result for the same request.
+func shouldApplyLateResult(currentStatus: AlbumPlaybackStatus) -> Bool {
+    if case .confirmed = currentStatus { return false }
+    return true
+}
+
+#if canImport(SpotifyiOS)
+/// What `PlaybackManager` does with one `SpotifyAppRemoteActivationResult`
+/// — a pure mapping, factored out so the rule itself (only these three
+/// outcomes are definitive rejections; a connection hiccup or an
+/// unresolved confirmation defers to independent Web API confirmation
+/// rather than failing outright) can be tested without a live App Remote
+/// connection.
+enum AppRemoteActivationHandling: Equatable {
+    case confirmedImmediately
+    case rejected(message: String)
+    case deferToWebAPIConfirmation
+    case ignorable
+}
+
+func appRemoteActivationHandling(for result: SpotifyAppRemoteActivationResult) -> AppRemoteActivationHandling {
+    switch result {
+    case .confirmed:
+        return .confirmedImmediately
+    case .spotifyNotInstalled:
+        return .rejected(message: "Spotify isn't installed on this device. Install Spotify to play albums.")
+    case .authorizationFailed(let message):
+        return .rejected(message: "Spotify authorization wasn't completed: \(message)")
+    case .activationFailed:
+        return .rejected(message: "Couldn't start playback. Please try again.")
+    case .connectionUnavailable, .confirmationPending:
+        // Neither is a definitive failure — the activation request may
+        // well have succeeded despite App Remote's own connection/
+        // confirmation not resolving (verified via physical-device
+        // testing in Phase 04B.1i). Independent Web API confirmation is
+        // the decisive signal for these two outcomes.
+        return .deferToWebAPIConfirmation
+    case .alreadyInFlight:
+        return .ignorable
+    }
+}
+#endif

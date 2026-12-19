@@ -61,6 +61,7 @@ import os
                 }
                 .onChange(of: scenePhase) { _, newPhase in
                     appRemoteManager.handleScenePhaseChange(newPhase)
+                    playbackManager.handleScenePhaseChange(newPhase)
                 }
                 #endif
         }

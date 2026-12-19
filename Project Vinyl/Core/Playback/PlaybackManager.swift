@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import SwiftUI
 import os
 
 /// Confirmed now-playing info surfaced once a "Play Album" request has
@@ -201,7 +202,9 @@ final class PlaybackManager {
     }
 
     /// Confirms playback using the existing Web API playback-state
-    /// endpoint — bounded (a handful of short, spaced attempts, not
+    /// endpoint — the single confirmation path reused after *both* direct
+    /// Web API playback and an App Remote activation handoff (Phase
+    /// 04B.1i). Bounded (a handful of short, spaced attempts, not
     /// continuous polling) and inherently rate-limit-aware since it goes
     /// through the same `SpotifyAPIClient`/`SpotifyRateLimitCoordinator` as
     /// every other Web API call. Verifies both that something is playing
@@ -246,36 +249,98 @@ final class PlaybackManager {
     }
 
     #if canImport(SpotifyiOS)
+    /// One pending App Remote activation awaiting independent Web API
+    /// confirmation once Vinyl returns to the foreground — see
+    /// `handleScenePhaseChange`. Holding this (rather than confirming
+    /// immediately) is the Phase 04B.1i fix: physical-device testing
+    /// verified that App Remote's *own* player-state confirmation can
+    /// simply never resolve even though Spotify already started playing,
+    /// so `performPlayAlbumViaAppRemote` no longer blocks the visible
+    /// `status` on it.
+    private struct PendingActivation {
+        let requestID: PlaybackRequestID
+        let albumURI: String
+        let title: String
+        let artistName: String
+    }
+    private var pendingActivation: PendingActivation?
+
     /// Fallback path, used only when the Web API explicitly reports no
     /// active device — delegates to the proven App Remote activation
-    /// mechanism (wake Spotify, start the album, automatic return).
+    /// mechanism (wake Spotify, start the album, automatic return). Does
+    /// *not* block `status` on App Remote's own confirmation: that's
+    /// deferred to an independent Web API check, started once Vinyl
+    /// returns to the foreground (`handleScenePhaseChange`). App Remote's
+    /// own confirmation (if it resolves at all) still arrives as
+    /// supplementary evidence via `reconcileWithAppRemoteState`.
     private func performPlayAlbumViaAppRemote(requestID: PlaybackRequestID, uri: String, title: String, artistName: String, expectedTrackURIs: [String]) async {
+        logger.debug("Reason for App Remote activation: no active device for request \(requestID.description, privacy: .public) — activation initiated.")
+        pendingActivation = PendingActivation(requestID: requestID, albumURI: uri, title: title, artistName: artistName)
+
         let result = await appRemoteManager.playAlbum(uri: uri, expectedTrackURIs: expectedTrackURIs)
         guard requestID == currentRequestID else {
             logger.debug("Discarding App Remote activation result for superseded request \(requestID.description, privacy: .public).")
             return
         }
-        logger.debug("Playback confirmation source: App Remote activation for request \(requestID.description, privacy: .public).")
-        switch result {
-        case .confirmed:
+        logger.debug("Activation completion: App Remote result for request \(requestID.description, privacy: .public) — \(String(describing: result), privacy: .public).")
+
+        switch appRemoteActivationHandling(for: result) {
+        case .confirmedImmediately:
+            logger.debug("Confirmation transport: App Remote (immediate) for request \(requestID.description, privacy: .public).")
+            pendingActivation = nil
             status = .confirmed(NowPlayingAlbumInfo(albumTitle: title, artistName: artistName))
-        case .spotifyNotInstalled:
-            status = .rejected(message: "Spotify isn't installed on this device. Install Spotify to play albums.")
-        case .authorizationFailed(let message):
-            status = .rejected(message: "Spotify authorization wasn't completed: \(message)")
-        case .connectionUnavailable:
-            status = .connectionUnavailable(message: "Couldn't connect to Spotify. Please try again.")
-        case .activationFailed:
-            status = .rejected(message: "Couldn't start playback. Please try again.")
-        case .confirmationPending:
-            // Not a definitive failure — the request is still tracked, and
-            // `reconcileWithAppRemoteState` below will still accept a
-            // later valid confirmation for it.
-            status = .unconfirmed(message: "Still waiting to confirm playback started. It may just be taking a moment.")
-        case .alreadyInFlight:
+        case .rejected(let message):
+            applyAppRemoteRejection(message, requestID: requestID)
+        case .deferToWebAPIConfirmation:
+            // Not a definitive failure — App Remote's own connection/
+            // confirmation didn't resolve one way or the other, but the
+            // activation request itself may well have succeeded anyway
+            // (this is exactly what physical-device testing showed).
+            // `pendingActivation` stays set so `handleScenePhaseChange`
+            // starts the decisive, independent Web API confirmation;
+            // `status` is left untouched here so no premature warning is
+            // shown.
+            logger.debug("App Remote activation result for request \(requestID.description, privacy: .public) was inconclusive — deferring to independent Web API confirmation.")
+        case .ignorable:
             // PlaybackManager's own `playTask` guard already prevents this
             // from being reachable — nothing to surface.
             break
+        }
+    }
+
+    /// Applies a definitive App Remote rejection, unless a *different*
+    /// confirmation source has already confirmed this same request in the
+    /// meantime (the App Remote result and the independent Web API
+    /// confirmation race once `pendingActivation` is consumed; a late
+    /// rejection must never downgrade an already-confirmed status — see
+    /// `shouldApplyLateResult`).
+    private func applyAppRemoteRejection(_ message: String, requestID: PlaybackRequestID) {
+        pendingActivation = nil
+        guard requestID == currentRequestID else { return }
+        guard shouldApplyLateResult(currentStatus: status) else {
+            logger.debug("Ignoring late App Remote rejection for request \(requestID.description, privacy: .public) — already confirmed via another transport.")
+            return
+        }
+        status = .rejected(message: message)
+    }
+
+    /// Starts the bounded, rate-limit-aware Web API confirmation once
+    /// Vinyl returns to the foreground after an App Remote activation
+    /// handoff — independent of whether App Remote's own connection ever
+    /// establishes. Consumes `pendingActivation` immediately so a second
+    /// `.active` transition (e.g. `.active → .inactive → .active` churn)
+    /// can never start a duplicate confirmation task, and discards it
+    /// silently if a newer request has since superseded it.
+    func handleScenePhaseChange(_ phase: ScenePhase) {
+        guard phase == .active, let activation = pendingActivation else { return }
+        pendingActivation = nil
+        guard activation.requestID == currentRequestID else {
+            logger.debug("Discarding pending activation for superseded request \(activation.requestID.description, privacy: .public) on foreground return.")
+            return
+        }
+        logger.debug("Returned to foreground — starting independent Web API confirmation for request \(activation.requestID.description, privacy: .public).")
+        Task { [weak self] in
+            await self?.confirmWebAPIPlayback(requestID: activation.requestID, uri: activation.albumURI, title: activation.title, artistName: activation.artistName)
         }
     }
 
