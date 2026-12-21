@@ -16,6 +16,10 @@ final class SpotifyService {
     /// behavior.
     var requestCount: Int { client.requestCount }
 
+    /// The HTTP status code of the most recently completed request —
+    /// diagnostic visibility only, see `SpotifyAPIClient.lastHTTPStatusCode`.
+    var lastHTTPStatusCode: Int? { client.lastHTTPStatusCode }
+
     func fetchCurrentUserProfile() async throws -> SpotifyUserProfile {
         try await client.get("me")
     }
@@ -178,6 +182,43 @@ final class SpotifyService {
 
     func fetchCurrentPlaybackState() async throws -> SpotifyPlaybackState? {
         try await client.getOptional("me/player")
+    }
+
+    // MARK: - Playback controls (Phase 04B.2b)
+
+    func pausePlayback(deviceID: String? = nil) async throws {
+        var queryItems: [URLQueryItem] = []
+        if let deviceID {
+            queryItems.append(URLQueryItem(name: "device_id", value: deviceID))
+        }
+        try await client.put("me/player/pause", queryItems: queryItems)
+    }
+
+    /// Resumes the current context/track — deliberately no `context_uri`/
+    /// `offset` body (unlike `startAlbumPlayback`), which is what makes this
+    /// a resume rather than a restart from the album's first track.
+    func resumePlayback(deviceID: String? = nil) async throws {
+        var queryItems: [URLQueryItem] = []
+        if let deviceID {
+            queryItems.append(URLQueryItem(name: "device_id", value: deviceID))
+        }
+        try await client.put("me/player/play", queryItems: queryItems)
+    }
+
+    func skipToNext(deviceID: String? = nil) async throws {
+        var queryItems: [URLQueryItem] = []
+        if let deviceID {
+            queryItems.append(URLQueryItem(name: "device_id", value: deviceID))
+        }
+        try await client.post("me/player/next", queryItems: queryItems)
+    }
+
+    func skipToPrevious(deviceID: String? = nil) async throws {
+        var queryItems: [URLQueryItem] = []
+        if let deviceID {
+            queryItems.append(URLQueryItem(name: "device_id", value: deviceID))
+        }
+        try await client.post("me/player/previous", queryItems: queryItems)
     }
 }
 

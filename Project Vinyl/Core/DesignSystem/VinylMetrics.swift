@@ -21,6 +21,10 @@ enum VinylRadius {
 enum VinylMetrics {
     /// Minimum width/height for any tappable control, per Apple's HIG.
     static let minimumInteractiveTarget: CGFloat = 44
+    /// Diameter of the central play/pause control in Now Playing —
+    /// intentionally larger than `minimumInteractiveTarget` so it reads as
+    /// the dominant control in the playback control group.
+    static let playbackPrimaryControlDiameter: CGFloat = 64
 }
 
 /// Fixed icon point sizes, applied directly with no Dynamic Type scaling —
@@ -34,4 +38,10 @@ enum VinylIconSize {
     static let searchIcon: CGFloat = 18
     static let sortIcon: CGFloat = 16
     static let navigation: CGFloat = 20
+    /// Previous/Next controls in Now Playing — smaller than
+    /// `playbackPrimary` so the central play/pause control keeps the
+    /// strongest visual hierarchy in the group.
+    static let playbackSecondary: CGFloat = 20
+    /// Central play/pause control in Now Playing.
+    static let playbackPrimary: CGFloat = 26
 }

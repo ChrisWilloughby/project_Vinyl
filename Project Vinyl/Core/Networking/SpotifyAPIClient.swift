@@ -90,6 +90,14 @@ final class SpotifyAPIClient {
     /// sync logging) reads this; it has no effect on behavior.
     private(set) var requestCount = 0
 
+    /// The HTTP status code of the most recently completed request —
+    /// diagnostic visibility only (e.g. pause/resume control logging), so a
+    /// DEBUG log can report "HTTP response status" without this client's
+    /// `put`/`post`/`get` call sites needing to return it themselves. Never
+    /// read by any routing/retry decision — those already act on the typed
+    /// `SpotifyAPIError` thrown below.
+    private(set) var lastHTTPStatusCode: Int?
+
     init(authManager: SpotifyAuthManager, session: URLSession = .shared) {
         self.authManager = authManager
         self.session = session
@@ -125,6 +133,14 @@ final class SpotifyAPIClient {
         let bodyData = jsonBody.isEmpty ? nil : try? JSONSerialization.data(withJSONObject: jsonBody)
         let url = try resolveURL(path: path, queryItems: queryItems)
         _ = try await send(method: "PUT", url: url, body: bodyData)
+    }
+
+    /// Spotify's skip-to-previous/next endpoints are `POST`s with no body
+    /// (unlike `/me/player/play`'s `PUT`) — added for those, alongside the
+    /// existing `get`/`put`.
+    func post(_ path: String, queryItems: [URLQueryItem] = []) async throws {
+        let url = try resolveURL(path: path, queryItems: queryItems)
+        _ = try await send(method: "POST", url: url, body: nil)
     }
 
     private func decode<T: Decodable>(_ data: Data) throws -> T {
@@ -195,6 +211,7 @@ final class SpotifyAPIClient {
         guard let httpResponse = response as? HTTPURLResponse else {
             throw SpotifyAPIError.invalidResponse
         }
+        lastHTTPStatusCode = httpResponse.statusCode
 
         switch httpResponse.statusCode {
         case 200..<300:

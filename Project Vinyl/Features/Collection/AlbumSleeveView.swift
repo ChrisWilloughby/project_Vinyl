@@ -159,13 +159,36 @@ struct AlbumSleeveView: View {
         }
     }
 
+    /// Whether this album is already the current confirmed Now Playing
+    /// session — Phase 04B.2b.1 fix: "Play Album" is never disabled once a
+    /// session is confirmed (so the user can still reach this screen by
+    /// browsing back to it), so without this check, tapping it again
+    /// replayed the already-playing album from its first track, including
+    /// a redundant second Spotify application handoff if the active device
+    /// had since gone idle. Pausing/resuming/skipping belong to Now
+    /// Playing's own controls instead.
+    private var isAlreadyCurrentAlbum: Bool {
+        isReplayOfConfirmedAlbum(requestedAlbumURI: album.albumURI, lastConfirmedAlbumURI: playbackManager.lastConfirmedInfo?.albumURI)
+    }
+
     private func playAlbum() {
-        let expectedTrackURIs = viewModel?.tracks.map(\.trackURI) ?? []
+        let expectedTracks = tracks.map { track in
+            PlaybackTrackReference(
+                id: track.spotifyTrackID,
+                uri: track.trackURI,
+                title: track.title,
+                durationMs: track.durationMs,
+                discNumber: track.discNumber,
+                trackNumber: track.trackNumber
+            )
+        }
         trackedRequestID = playbackManager.playAlbum(
+            albumID: album.spotifyAlbumID,
             uri: album.albumURI,
             title: viewModel?.title ?? album.title,
             artistName: viewModel?.artistName ?? (album.artistNames.first ?? "Unknown Artist"),
-            expectedTrackURIs: expectedTrackURIs
+            artworkURL: viewModel?.artworkURL ?? album.artworkURLString.flatMap(URL.init(string:)),
+            expectedTracks: expectedTracks
         )
     }
 
@@ -456,7 +479,7 @@ struct AlbumSleeveView: View {
                     .clipShape(RoundedRectangle(cornerRadius: VinylRadius.medium, style: .continuous))
             }
             .buttonStyle(.plain)
-            .disabled(playbackManager.isStarting)
+            .disabled(playbackManager.isStarting || isAlreadyCurrentAlbum)
 
             Button {
                 // Favoriting intentionally not implemented in this ticket.

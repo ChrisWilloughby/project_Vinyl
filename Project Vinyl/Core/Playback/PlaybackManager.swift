@@ -3,11 +3,137 @@ import Observation
 import SwiftUI
 import os
 
+/// Minimal, persistence-independent snapshot of one cached track — passed
+/// into `playAlbum` so a confirmed Web API or App Remote result can be
+/// enriched with disc/track position and duration without `PlaybackManager`
+/// depending on SwiftData or `CollectionRepository` directly. Callers build
+/// this from already-cached `CachedTrack` rows — never a dedicated fetch.
+struct PlaybackTrackReference: Equatable {
+    let id: String
+    let uri: String
+    let title: String
+    let durationMs: Int
+    let discNumber: Int
+    let trackNumber: Int
+}
+
 /// Confirmed now-playing info surfaced once a "Play Album" request has
-/// actually been verified as playing — not just requested.
+/// actually been verified as playing — not just requested. Album-level
+/// fields are always known (supplied by the caller at request time); track-
+/// level fields are filled in from whichever transport confirmed playback
+/// and may be partial — e.g. `discNumber`/`trackNumber` are only available
+/// when the playing track can be matched against the cached track listing
+/// passed into `playAlbum`.
 struct NowPlayingAlbumInfo: Equatable {
+    let albumID: String
+    let albumURI: String
     let albumTitle: String
     let artistName: String
+    let artworkURL: URL?
+    let trackID: String?
+    let trackTitle: String?
+    let trackDurationMs: Int?
+    let playbackPositionMs: Int?
+    let isPlaying: Bool
+    let discNumber: Int?
+    let trackNumber: Int?
+
+    init(
+        albumID: String = "",
+        albumURI: String = "",
+        albumTitle: String,
+        artistName: String,
+        artworkURL: URL? = nil,
+        trackID: String? = nil,
+        trackTitle: String? = nil,
+        trackDurationMs: Int? = nil,
+        playbackPositionMs: Int? = nil,
+        isPlaying: Bool = true,
+        discNumber: Int? = nil,
+        trackNumber: Int? = nil
+    ) {
+        self.albumID = albumID
+        self.albumURI = albumURI
+        self.albumTitle = albumTitle
+        self.artistName = artistName
+        self.artworkURL = artworkURL
+        self.trackID = trackID
+        self.trackTitle = trackTitle
+        self.trackDurationMs = trackDurationMs
+        self.playbackPositionMs = playbackPositionMs
+        self.isPlaying = isPlaying
+        self.discNumber = discNumber
+        self.trackNumber = trackNumber
+    }
+}
+
+/// Everything one `playAlbum` call needs threaded through both the Web API
+/// and App Remote confirmation paths so a confirmed `NowPlayingAlbumInfo`
+/// can be built without re-fetching anything already known at request time.
+private struct PlaybackRequestContext {
+    let albumID: String
+    let albumURI: String
+    let albumTitle: String
+    let artistName: String
+    let artworkURL: URL?
+    let expectedTracks: [PlaybackTrackReference]
+
+    /// Resolves disc/track position (and, as a fallback, title/duration) for
+    /// a playing track identified by its Spotify track ID — `nil` if it
+    /// can't be matched against the cached listing passed in at request
+    /// time (e.g. an album whose details were never fetched).
+    func expectedTrack(forID trackID: String?) -> PlaybackTrackReference? {
+        guard let trackID else { return nil }
+        return expectedTracks.first { $0.id == trackID }
+    }
+}
+
+/// One pause/resume/skip command `PlaybackManager` can issue once a session
+/// is confirmed — distinct from `playAlbum`, which starts a whole new
+/// album rather than controlling the one already playing.
+private enum PlaybackControlAction: Equatable {
+    case pause
+    case resume
+    case previousTrack
+    case nextTrack
+}
+
+/// Short, diagnostics-only label for why a Web API control command failed —
+/// factored out so pause/resume log lines read as "no active device" or
+/// "rate limited" rather than a full `localizedDescription` sentence.
+/// Logging only; never used to make a routing decision (see
+/// `webAPIPlaybackRoutingDecision`, which already owns that for `playAlbum`).
+private func spotifyAPIErrorReason(_ error: Error) -> String {
+    switch error {
+    case SpotifyAPIError.noActiveDevice:
+        return "no active device"
+    case SpotifyAPIError.rateLimitCooldown:
+        return "rate limited"
+    case SpotifyAPIError.notAuthorized:
+        return "not authorized"
+    case SpotifyAPIError.restricted(_, _, let reason, _):
+        return "restricted\(reason.map { " (\($0))" } ?? "")"
+    case SpotifyAPIError.httpError(let status, _, _):
+        return "HTTP error \(status)"
+    case SpotifyAPIError.transportError:
+        return "transport error"
+    case SpotifyAPIError.decodingFailed:
+        return "decoding failed"
+    case SpotifyAPIError.invalidResponse:
+        return "invalid response"
+    default:
+        return "unknown"
+    }
+}
+
+/// What Now Playing should actually render — derived from `PlaybackManager`'s
+/// own state rather than read off `status` directly, since the last
+/// *confirmed* album must keep displaying while a newer request is still in
+/// flight (see `PlaybackManager.lastConfirmedInfo`).
+enum NowPlayingDisplayState: Equatable {
+    case empty
+    case awaitingConfirmation
+    case confirmed(NowPlayingAlbumInfo)
 }
 
 /// Everything the UI needs to know about an in-flight or completed "Play
@@ -55,29 +181,57 @@ enum AlbumPlaybackStatus: Equatable {
 @MainActor
 @Observable
 final class PlaybackManager {
-    private(set) var status: AlbumPlaybackStatus = .idle
+    private(set) var status: AlbumPlaybackStatus = .idle {
+        didSet {
+            // The single point where a new confirmation is captured — every
+            // confirmation path (Web API, App Remote activation, App Remote
+            // reconciliation) sets `status` rather than this directly, so
+            // Now Playing always has the latest confirmed album/track even
+            // after `status` itself has since moved on to a newer, not-yet-
+            // confirmed request.
+            if case .confirmed(let info) = status {
+                lastConfirmedInfo = info
+            }
+        }
+    }
     /// Identifies the most recent `playAlbum` request — exposed so a
     /// consumer (e.g. `AlbumSleeveView`) can tell whether a given `status`
     /// change still belongs to the request *it* made, rather than to a
     /// newer one that has since superseded it.
     private(set) var currentRequestID: PlaybackRequestID?
 
+    /// The most recently *confirmed* playback snapshot, independent of
+    /// `status` — Now Playing reads this (via `nowPlayingDisplayState`)
+    /// rather than `status` directly, so starting a new album never blanks
+    /// or replaces what's displayed until the new request is itself
+    /// confirmed.
+    private(set) var lastConfirmedInfo: NowPlayingAlbumInfo?
+
     private let service: SpotifyService
+    /// The most recent `playAlbum` request's full context — lets a control
+    /// command's reconciliation resolve disc/track position from the cached
+    /// track listing (see `applyReconciledState`), and (on iOS) lets the App
+    /// Remote reconciliation observer below recognize a player-state event
+    /// (from a connection the user may separately have established) as
+    /// corroborating evidence for *this* request (by comparing album URIs),
+    /// ignoring ambient Spotify activity that doesn't match anything Vinyl
+    /// itself asked to play.
+    private var lastRequestContext: PlaybackRequestContext?
     #if canImport(SpotifyiOS)
     private let appRemoteManager: SpotifyAppRemoteManager
-    /// The normalized album URI the most recent `playAlbum` call is
-    /// tracking — lets the App Remote reconciliation observer below
-    /// recognize a player-state event (from a connection the user may
-    /// separately have established) as corroborating evidence for
-    /// *this* request, and ignore ambient Spotify activity that doesn't
-    /// match anything Vinyl itself asked to play.
-    private var trackingAlbumURI: String?
     #endif
     private var playTask: Task<Void, Never>?
+    /// A pause/resume/skip command currently in flight (including its
+    /// post-command reconciliation) — guards `canUseControls` so a second
+    /// control tap can never overlap the first and produce inconsistent
+    /// playback state.
+    private var controlTask: Task<Void, Never>?
     private let logger = Logger(subsystem: "com.projectvinyl.app", category: "PlaybackManager")
 
     private static let webAPIConfirmationAttempts = 3
     private static let webAPIConfirmationDelayNanoseconds: UInt64 = 700_000_000
+    private static let controlReconciliationAttempts = 2
+    private static let controlReconciliationDelayNanoseconds: UInt64 = 400_000_000
 
     #if canImport(SpotifyiOS)
     init(authManager: SpotifyAuthManager, appRemoteManager: SpotifyAppRemoteManager) {
@@ -96,6 +250,68 @@ final class PlaybackManager {
         return false
     }
 
+    /// What the Now Playing screen should render right now: the last
+    /// confirmed album/track if one exists (even while a newer, not-yet-
+    /// confirmed request is in flight), otherwise whether a first-ever
+    /// confirmation is still pending or nothing has been requested at all.
+    var nowPlayingDisplayState: NowPlayingDisplayState {
+        if let lastConfirmedInfo {
+            return .confirmed(lastConfirmedInfo)
+        }
+        switch status {
+        case .starting, .unconfirmed:
+            return .awaitingConfirmation
+        case .idle, .noActiveDevice, .rateLimited, .rejected, .connectionUnavailable, .confirmed:
+            return .empty
+        }
+    }
+
+    /// Whether `status` is `.confirmed` for the current request right now —
+    /// *not* whether `playTask` has physically finished running (see
+    /// `canUseControls`'s Phase 04B.2b.1 fix for why those two can diverge).
+    /// Every path that sets `status = .confirmed` already checks it's doing
+    /// so for `currentRequestID`, so this is always accurate for whichever
+    /// request is most recent — including a paused one.
+    private var isCurrentRequestConfirmed: Bool {
+        if case .confirmed = status { return true }
+        return false
+    }
+
+    /// Whether a pause/resume/skip command can be issued right now —
+    /// requires the *current* request to be confirmed (see
+    /// `isCurrentRequestConfirmed`) and no other control command
+    /// (`controlTask`) already in flight. The Now Playing controls are
+    /// disabled whenever this is `false`.
+    var canUseControls: Bool {
+        canUsePlaybackControls(isCurrentRequestConfirmed: isCurrentRequestConfirmed, isControlInFlight: controlTask != nil)
+    }
+
+    /// Whether the next-track control is safe to use — `false` only when
+    /// the currently confirmed track is provably the cached album listing's
+    /// last track, so the command can never advance Spotify past the album
+    /// boundary into unrelated content. Unknown boundaries (no cached track
+    /// listing, or the track's position wasn't resolved) default to
+    /// enabled, consistent with `isFinalTrackInAlbum`'s `nil` meaning
+    /// "unknown" rather than "not last".
+    var canSkipToNext: Bool {
+        canSkipToNextTrack(
+            canUseControls: canUseControls,
+            discNumber: lastConfirmedInfo?.discNumber,
+            trackNumber: lastConfirmedInfo?.trackNumber,
+            tracks: lastRequestContext?.expectedTracks ?? []
+        )
+    }
+
+    /// Whether the previous-track control is safe to use. Unlike
+    /// `canSkipToNext`, this is never disabled at the album's first track —
+    /// Spotify's own previous-track command restarts the current track
+    /// rather than leaving the album context, so there's no equivalent risk
+    /// of advancing into unrelated content (see `isFirstTrackInAlbum`,
+    /// tracked but not used to gate this).
+    var canSkipToPrevious: Bool {
+        canUseControls
+    }
+
     /// Starts playback of an album's full tracklist from its first track,
     /// with shuffle and repeat off, then verifies it's actually playing
     /// before reporting success. Only ever called in response to explicit
@@ -104,26 +320,62 @@ final class PlaybackManager {
     /// duplicate. Returns the new request's identifier so the caller can
     /// correlate later `status` changes with *this specific* request.
     ///
-    /// - Parameter expectedTrackURIs: the album's cached track URIs, if
-    ///   known — passed through as supporting (non-decisive) evidence to
-    ///   the App Remote fallback on iOS; see `SpotifyAppRemoteManager`.
+    /// - Parameters:
+    ///   - albumID: the album's Spotify ID — carried through into a
+    ///     confirmed `NowPlayingAlbumInfo`, never used to make another
+    ///     request.
+    ///   - artworkURL: the album's already-cached artwork URL, if any.
+    ///   - expectedTracks: the album's cached track listing, if known —
+    ///     passed through as supporting (non-decisive) evidence to the App
+    ///     Remote fallback on iOS (see `SpotifyAppRemoteManager`), and used
+    ///     to resolve a confirmed track's disc/track position and
+    ///     duration without any extra request.
     @discardableResult
-    func playAlbum(uri: String, title: String, artistName: String, expectedTrackURIs: [String] = []) -> PlaybackRequestID {
+    func playAlbum(
+        albumID: String,
+        uri: String,
+        title: String,
+        artistName: String,
+        artworkURL: URL?,
+        expectedTracks: [PlaybackTrackReference] = []
+    ) -> PlaybackRequestID {
         let requestID = PlaybackRequestID()
         guard playTask == nil else {
             // A request is already in flight — don't start a competing
             // one; report the ID of whatever is already running so the
             // caller can still correlate against it.
+            logger.debug("playAlbum dispatch source: ignored — a playTask is already in flight for request \(self.currentRequestID?.description ?? "?", privacy: .public).")
+            return currentRequestID ?? requestID
+        }
+        guard !isReplayOfConfirmedAlbum(requestedAlbumURI: uri, lastConfirmedAlbumURI: lastConfirmedInfo?.albumURI) else {
+            // Phase 04B.2b.1 fix: the Album Sleeve's "Play Album" button is
+            // never disabled once a session is already confirmed (so the
+            // user can still reach it by browsing back to it) — without
+            // this guard, tapping it again replayed the already-playing
+            // album from its first track, including a second, unnecessary
+            // Spotify application handoff if the active device had since
+            // gone idle. Pause/resume/skip belong to the dedicated
+            // controls instead.
+            logger.debug("playAlbum dispatch source: ignored — requested album matches the already-confirmed current request \(self.currentRequestID?.description ?? "?", privacy: .public); use pause/resume/skip controls instead.")
             return currentRequestID ?? requestID
         }
 
+        let context = PlaybackRequestContext(
+            albumID: albumID,
+            albumURI: uri,
+            albumTitle: title,
+            artistName: artistName,
+            artworkURL: artworkURL,
+            expectedTracks: expectedTracks
+        )
+
         currentRequestID = requestID
         status = .starting
-        #if canImport(SpotifyiOS)
-        trackingAlbumURI = normalizedSpotifyURI(uri)
-        #endif
+        lastRequestContext = context
+        logger.debug("playTask created for request \(requestID.description, privacy: .public).")
         playTask = Task { [weak self] in
-            await self?.performPlayAlbum(requestID: requestID, uri: uri, title: title, artistName: artistName, expectedTrackURIs: expectedTrackURIs)
+            await self?.performPlayAlbum(requestID: requestID, context: context)
+            self?.logger.debug("playTask completed for request \(requestID.description, privacy: .public).")
             self?.playTask = nil
         }
         return requestID
@@ -139,20 +391,209 @@ final class PlaybackManager {
         status = .idle
     }
 
+    // MARK: - Playback controls (Phase 04B.2b)
+
+    /// Pauses playback on whatever device is currently active. Needs no App
+    /// Remote connection — goes through the Web API only, same as every
+    /// other control here.
+    func pause() {
+        logger.debug("Button action received: pause — currentRequestID: \(self.currentRequestID?.description ?? "none", privacy: .public), canUseControls: \(self.canUseControls, privacy: .public), lastConfirmedInfo.isPlaying: \(self.lastConfirmedInfo?.isPlaying.description ?? "nil", privacy: .public), outstanding App Remote activation: \(self.outstandingAppRemoteActivationDescription, privacy: .public).")
+        performControl(.pause)
+    }
+
+    /// Resumes playback of the current context/track — a bare `PUT
+    /// /me/player/play` with no body, distinct from `playAlbum`'s version
+    /// (which also supplies `context_uri`/`offset` to start a specific
+    /// album from its first track).
+    func resume() {
+        logger.debug("Button action received: resume — currentRequestID: \(self.currentRequestID?.description ?? "none", privacy: .public), canUseControls: \(self.canUseControls, privacy: .public), lastConfirmedInfo.isPlaying: \(self.lastConfirmedInfo?.isPlaying.description ?? "nil", privacy: .public), outstanding App Remote activation: \(self.outstandingAppRemoteActivationDescription, privacy: .public).")
+        performControl(.resume)
+    }
+
+    /// Skips to the previous track. Always available whenever controls are
+    /// usable at all — see `canSkipToPrevious`.
+    func skipToPrevious() {
+        guard canSkipToPrevious else { return }
+        performControl(.previousTrack)
+    }
+
+    /// Skips to the next track — a no-op (rather than issuing the command)
+    /// when the currently confirmed track is provably the album's last, so
+    /// this control can never intentionally advance Spotify past the album
+    /// boundary into unrelated content. See `canSkipToNext`.
+    func skipToNext() {
+        guard canSkipToNext else { return }
+        performControl(.nextTrack)
+    }
+
+    /// Dispatches one control command, guarded by `canUseControls` so a
+    /// command can never fire while an album switch or another control
+    /// command is already in flight. Captures `currentRequestID` at
+    /// dispatch time (not whenever its reconciliation eventually resolves)
+    /// so a late reconciliation can detect that a *different* album has
+    /// since been requested and discard itself rather than overwriting that
+    /// newer album's confirmed state — the same staleness pattern
+    /// `confirmWebAPIPlayback` already uses.
+    private func performControl(_ action: PlaybackControlAction) {
+        guard let requestID = currentRequestID else {
+            logger.debug("Playback command dispatch source: \(String(describing: action), privacy: .public) ignored — no current request to control.")
+            return
+        }
+        guard canUseControls else {
+            logger.debug("Playback command dispatch source: \(String(describing: action), privacy: .public) ignored for request \(requestID.description, privacy: .public) — disabled reason: \(self.controlUnavailableReason, privacy: .public).")
+            return
+        }
+
+        logger.debug("controlTask created for \(String(describing: action), privacy: .public) (request \(requestID.description, privacy: .public)).")
+        controlTask = Task { [weak self] in
+            let commandSucceeded = await self?.executeControl(action, requestID: requestID) ?? false
+            // Deliberately distinct from "command succeeded" above — this
+            // marks only that the task itself finished running (success or
+            // failure), so a diagnostics reader can never mistake "the
+            // control task completed" for "the command actually worked".
+            self?.logger.debug("controlTask completed for \(String(describing: action), privacy: .public) (request \(requestID.description, privacy: .public)) — command \(commandSucceeded ? "succeeded" : "failed", privacy: .public).")
+            self?.controlTask = nil
+        }
+    }
+
+    /// Whether an App Remote activation begun by a prior `playAlbum` call
+    /// is still awaiting its outcome (see `performPlayAlbumViaAppRemote`/
+    /// `handleScenePhaseChange`) — diagnostic logging visibility only,
+    /// never read by any routing decision.
+    private var outstandingAppRemoteActivationDescription: String {
+        #if canImport(SpotifyiOS)
+        return pendingActivation != nil ? "pending" : "none"
+        #else
+        return "n/a (no App Remote on this platform)"
+        #endif
+    }
+
+    /// Human-readable reason `canUseControls` is currently `false` — DEBUG
+    /// logging visibility only (see `performControl`), never shown in the
+    /// production UI.
+    private var controlUnavailableReason: String {
+        if controlTask != nil { return "another control command is already in flight" }
+        if !isCurrentRequestConfirmed { return "current request isn't confirmed yet" }
+        return "unknown"
+    }
+
+    /// Issues the Web API command for one control action. Deliberately no
+    /// App Remote fallback and no surfaced `status` change on failure — a
+    /// control command failing (a transient network blip, a rate limit, or
+    /// Spotify reporting no active device) must never trigger a visible
+    /// Spotify handoff or a disruptive alert; the last confirmed state
+    /// simply keeps displaying unchanged.
+    @discardableResult
+    private func executeControl(_ action: PlaybackControlAction, requestID: PlaybackRequestID) async -> Bool {
+        logger.debug("Playback control requested: \(String(describing: action), privacy: .public) (request \(requestID.description, privacy: .public)).")
+        do {
+            switch action {
+            case .pause:
+                try await service.pausePlayback()
+            case .resume:
+                try await service.resumePlayback()
+            case .previousTrack:
+                try await service.skipToPrevious()
+            case .nextTrack:
+                try await service.skipToNext()
+            }
+        } catch {
+            logger.error("Playback control (\(String(describing: action), privacy: .public)) failed — HTTP status: \(self.service.lastHTTPStatusCode.map(String.init) ?? "none", privacy: .public), API error reason: \(spotifyAPIErrorReason(error), privacy: .public), description: \(error.localizedDescription, privacy: .public)")
+            return false
+        }
+        logger.debug("Playback control (\(String(describing: action), privacy: .public)) HTTP response status: \(self.service.lastHTTPStatusCode.map(String.init) ?? "unknown", privacy: .public) — command accepted, starting reconciliation.")
+        await reconcileAfterControl(requestID: requestID)
+        return true
+    }
+
+    /// Confirms the command's effect using the same Web API playback-state
+    /// endpoint every other confirmation path uses — bounded (a couple of
+    /// short, spaced attempts, not continuous polling) and inherently
+    /// rate-limit-aware. Takes the first state successfully fetched rather
+    /// than asserting a specific expected outcome: a confirmed *paused*
+    /// result is exactly as valid as a confirmed *playing* one, never a
+    /// failure. Abandons itself immediately if a newer `playAlbum` request
+    /// has superseded this one, and leaves the last confirmed state as-is
+    /// (rather than surfacing an error) if verification never resolves.
+    private func reconcileAfterControl(requestID: PlaybackRequestID) async {
+        logger.debug("Reconciliation attempt starting for request \(requestID.description, privacy: .public) — current request status: \(String(describing: self.status), privacy: .public).")
+        for attempt in 1...Self.controlReconciliationAttempts {
+            try? await Task.sleep(nanoseconds: Self.controlReconciliationDelayNanoseconds)
+            guard shouldApplyControlReconciliation(commandRequestID: requestID, currentRequestID: currentRequestID) else {
+                logger.debug("Abandoning control reconciliation — superseded by a newer playback request.")
+                return
+            }
+
+            do {
+                if let state = try await service.fetchCurrentPlaybackState() {
+                    await logDeviceAvailabilityForDiagnostics()
+                    applyReconciledState(state)
+                    return
+                }
+                logger.debug("Control reconciliation attempt \(attempt, privacy: .public): no playback state reported — HTTP status: \(self.service.lastHTTPStatusCode.map(String.init) ?? "unknown", privacy: .public).")
+            } catch SpotifyAPIError.rateLimitCooldown {
+                logger.debug("Control reconciliation rate-limited — leaving last confirmed state as-is.")
+                return
+            } catch {
+                logger.error("Control reconciliation attempt \(attempt, privacy: .public) failed — HTTP status: \(self.service.lastHTTPStatusCode.map(String.init) ?? "none", privacy: .public), API error reason: \(spotifyAPIErrorReason(error), privacy: .public).")
+            }
+        }
+        logger.debug("Control reconciliation unresolved after \(Self.controlReconciliationAttempts, privacy: .public) attempts for request \(requestID.description, privacy: .public) — leaving last confirmed state as-is.")
+    }
+
+    /// Diagnostic-only: logs whether Spotify currently reports an active
+    /// device, and which one — never read by any production decision (the
+    /// routing rule that matters, `webAPIPlaybackRoutingDecision`, already
+    /// acts on the typed `noActiveDevice` error directly). `#if DEBUG`-gated
+    /// so this extra request is never issued in Release.
+    private func logDeviceAvailabilityForDiagnostics() async {
+        #if DEBUG
+        do {
+            let devices = try await service.fetchAvailableDevices()
+            let activeDevice = devices.first(where: \.isActive)
+            logger.debug("Diagnostics — available devices: \(devices.count, privacy: .public), active device present: \(activeDevice != nil, privacy: .public), active device name: \(activeDevice?.name ?? "none", privacy: .public).")
+        } catch {
+            logger.debug("Diagnostics — device availability check failed (non-fatal): \(spotifyAPIErrorReason(error), privacy: .public).")
+        }
+        #endif
+    }
+
+    /// Merges a freshly fetched playback state into the existing confirmed
+    /// album info — album-level fields always come from `current` (a
+    /// control command never changes the album), track-level fields from
+    /// the fresh state, with disc/track position resolved from
+    /// `lastRequestContext`'s cached listing exactly as the initial
+    /// confirmation does.
+    private func applyReconciledState(_ state: SpotifyPlaybackState) {
+        guard let current = lastConfirmedInfo else { return }
+        let matchedTrack = lastRequestContext?.expectedTrack(forID: state.item?.id)
+        logger.debug("Reconciliation outcome — status before: \(String(describing: self.status), privacy: .public), lastConfirmedInfo.isPlaying before: \(current.isPlaying, privacy: .public), observed isPlaying: \(state.isPlaying, privacy: .public), observed album/track: \(current.albumTitle, privacy: .public) / \(state.item?.name ?? "unknown", privacy: .public).")
+        status = .confirmed(reconciledNowPlayingInfo(
+            current: current,
+            trackID: state.item?.id,
+            trackTitle: state.item?.name,
+            trackDurationMs: state.item?.durationMs,
+            playbackPositionMs: state.progressMs,
+            isPlaying: state.isPlaying,
+            matchedTrack: matchedTrack
+        ))
+        logger.debug("Reconciliation outcome — status after: \(String(describing: self.status), privacy: .public), lastConfirmedInfo.isPlaying after: \(self.lastConfirmedInfo?.isPlaying.description ?? "nil", privacy: .public).")
+    }
+
     /// Web API first, always — it needs no App Remote connection and
     /// already handles the common case (an active device) reliably. App
     /// Remote activation is invoked only when Spotify explicitly reports
     /// no active device; rate limits, auth/network failures, and
     /// confirmation timeouts never trigger it.
-    private func performPlayAlbum(requestID: PlaybackRequestID, uri: String, title: String, artistName: String, expectedTrackURIs: [String]) async {
+    private func performPlayAlbum(requestID: PlaybackRequestID, context: PlaybackRequestContext) async {
         logger.debug("Selected playback transport: Web API (primary) for request \(requestID.description, privacy: .public).")
         do {
-            try await service.startAlbumPlayback(albumURI: uri)
+            try await service.startAlbumPlayback(albumURI: context.albumURI)
             logger.debug("Web API playback response: play command accepted for request \(requestID.description, privacy: .public).")
             await applyWebAPIPlaybackOptions()
-            await confirmWebAPIPlayback(requestID: requestID, uri: uri, title: title, artistName: artistName)
+            await confirmWebAPIPlayback(requestID: requestID, context: context)
         } catch {
-            await handleWebAPIPlaybackFailure(error, requestID: requestID, uri: uri, title: title, artistName: artistName, expectedTrackURIs: expectedTrackURIs)
+            await handleWebAPIPlaybackFailure(error, requestID: requestID, context: context)
         }
     }
 
@@ -160,16 +601,16 @@ final class PlaybackManager {
     /// (pure, unit-tested) — only a no-active-device report falls back to
     /// App Remote activation; rate limits, auth/network failures, and
     /// confirmation timeouts never trigger it.
-    private func handleWebAPIPlaybackFailure(_ error: Error, requestID: PlaybackRequestID, uri: String, title: String, artistName: String, expectedTrackURIs: [String]) async {
+    private func handleWebAPIPlaybackFailure(_ error: Error, requestID: PlaybackRequestID, context: PlaybackRequestContext) async {
         switch webAPIPlaybackRoutingDecision(for: error) {
         case .proceedToConfirmation:
             // Unreachable from this call site — only returned for a `nil`
             // error, and this function is only called with one.
             break
         case .fallBackToAppRemoteActivation:
-            logger.debug("Reason for App Remote activation: Web API reported no active device (request \(requestID.description, privacy: .public)).")
+            logger.debug("Spotify activation dispatch source: performPlayAlbumViaAppRemote (Web API reported no active device) for request \(requestID.description, privacy: .public).")
             #if canImport(SpotifyiOS)
-            await performPlayAlbumViaAppRemote(requestID: requestID, uri: uri, title: title, artistName: artistName, expectedTrackURIs: expectedTrackURIs)
+            await performPlayAlbumViaAppRemote(requestID: requestID, context: context)
             #else
             guard requestID == currentRequestID else { return }
             status = .noActiveDevice
@@ -214,8 +655,8 @@ final class PlaybackManager {
     /// request has superseded this one, and never resends the play command
     /// — an unresolved result after the bounded attempts is reported as
     /// `.unconfirmed`, not retried.
-    private func confirmWebAPIPlayback(requestID: PlaybackRequestID, uri: String, title: String, artistName: String) async {
-        let normalizedRequestedURI = normalizedSpotifyURI(uri)
+    private func confirmWebAPIPlayback(requestID: PlaybackRequestID, context: PlaybackRequestContext) async {
+        let normalizedRequestedURI = normalizedSpotifyURI(context.albumURI)
 
         for attempt in 1...Self.webAPIConfirmationAttempts {
             try? await Task.sleep(nanoseconds: Self.webAPIConfirmationDelayNanoseconds)
@@ -228,8 +669,22 @@ final class PlaybackManager {
                 let state = try await service.fetchCurrentPlaybackState()
                 logger.debug("Playback confirmation source: Web API, attempt \(attempt, privacy: .public)/\(Self.webAPIConfirmationAttempts, privacy: .public) — requested album: \(normalizedRequestedURI, privacy: .public), confirmed context: \(state?.context?.uri ?? "none", privacy: .public), isPlaying: \(state?.isPlaying ?? false, privacy: .public)")
 
-                if webAPIConfirmsPlayback(isPlaying: state?.isPlaying ?? false, contextURI: state?.context?.uri, requestedAlbumURI: uri) {
-                    status = .confirmed(NowPlayingAlbumInfo(albumTitle: title, artistName: artistName))
+                if webAPIConfirmsPlayback(isPlaying: state?.isPlaying ?? false, contextURI: state?.context?.uri, requestedAlbumURI: context.albumURI) {
+                    let matchedTrack = context.expectedTrack(forID: state?.item?.id)
+                    status = .confirmed(NowPlayingAlbumInfo(
+                        albumID: context.albumID,
+                        albumURI: context.albumURI,
+                        albumTitle: context.albumTitle,
+                        artistName: context.artistName,
+                        artworkURL: context.artworkURL,
+                        trackID: state?.item?.id,
+                        trackTitle: state?.item?.name ?? matchedTrack?.title,
+                        trackDurationMs: state?.item?.durationMs ?? matchedTrack?.durationMs,
+                        playbackPositionMs: state?.progressMs,
+                        isPlaying: true,
+                        discNumber: matchedTrack?.discNumber,
+                        trackNumber: matchedTrack?.trackNumber
+                    ))
                     return
                 }
             } catch SpotifyAPIError.rateLimitCooldown(let cooldownUntil) {
@@ -259,9 +714,7 @@ final class PlaybackManager {
     /// `status` on it.
     private struct PendingActivation {
         let requestID: PlaybackRequestID
-        let albumURI: String
-        let title: String
-        let artistName: String
+        let context: PlaybackRequestContext
     }
     private var pendingActivation: PendingActivation?
 
@@ -269,15 +722,15 @@ final class PlaybackManager {
     /// active device — delegates to the proven App Remote activation
     /// mechanism (wake Spotify, start the album, automatic return). Does
     /// *not* block `status` on App Remote's own confirmation: that's
-    /// deferred to an independent Web API check, started once Vinyl
-    /// returns to the foreground (`handleScenePhaseChange`). App Remote's
-    /// own confirmation (if it resolves at all) still arrives as
-    /// supplementary evidence via `reconcileWithAppRemoteState`.
-    private func performPlayAlbumViaAppRemote(requestID: PlaybackRequestID, uri: String, title: String, artistName: String, expectedTrackURIs: [String]) async {
-        logger.debug("Reason for App Remote activation: no active device for request \(requestID.description, privacy: .public) — activation initiated.")
-        pendingActivation = PendingActivation(requestID: requestID, albumURI: uri, title: title, artistName: artistName)
+    /// deferred to an independent, bounded Web API check, started by
+    /// whichever of `handleScenePhaseChange`, this function's own
+    /// activation-result completion, or `reconcileWithAppRemoteState`'s
+    /// ambient corroboration fires first (see `applyPendingActivationSignal`).
+    private func performPlayAlbumViaAppRemote(requestID: PlaybackRequestID, context: PlaybackRequestContext) async {
+        logger.debug("Spotify activation dispatch source: performPlayAlbumViaAppRemote — no active device for request \(requestID.description, privacy: .public), activation initiated. Note: this await can remain pending independently of Web API confirmation already having set `status` — see `canUseControls`.")
+        pendingActivation = PendingActivation(requestID: requestID, context: context)
 
-        let result = await appRemoteManager.playAlbum(uri: uri, expectedTrackURIs: expectedTrackURIs)
+        let result = await appRemoteManager.playAlbum(uri: context.albumURI, expectedTrackURIs: context.expectedTracks.map(\.uri))
         guard requestID == currentRequestID else {
             logger.debug("Discarding App Remote activation result for superseded request \(requestID.description, privacy: .public).")
             return
@@ -285,22 +738,20 @@ final class PlaybackManager {
         logger.debug("Activation completion: App Remote result for request \(requestID.description, privacy: .public) — \(String(describing: result), privacy: .public).")
 
         switch appRemoteActivationHandling(for: result) {
-        case .confirmedImmediately:
-            logger.debug("Confirmation transport: App Remote (immediate) for request \(requestID.description, privacy: .public).")
-            pendingActivation = nil
-            status = .confirmed(NowPlayingAlbumInfo(albumTitle: title, artistName: artistName))
+        case .confirmedImmediately, .deferToWebAPIConfirmation:
+            // Neither outcome sets `status` directly any more (Phase
+            // 04B.2b.3): Web API is the sole authority for a confirmed
+            // playback state, and App Remote's own result here — whether
+            // an immediate player-state match or an inconclusive
+            // connection/confirmation hiccup — only ever earns this
+            // request a bounded, independent Web API verification
+            // opportunity. `applyPendingActivationSignal` is a no-op if
+            // `handleScenePhaseChange` or an ambient App Remote
+            // corroboration already consumed `pendingActivation` first.
+            logger.debug("App Remote activation result for request \(requestID.description, privacy: .public): \(String(describing: result), privacy: .public) — requesting independent Web API verification.")
+            applyPendingActivationSignal(.activationResultCompletion)
         case .rejected(let message):
             applyAppRemoteRejection(message, requestID: requestID)
-        case .deferToWebAPIConfirmation:
-            // Not a definitive failure — App Remote's own connection/
-            // confirmation didn't resolve one way or the other, but the
-            // activation request itself may well have succeeded anyway
-            // (this is exactly what physical-device testing showed).
-            // `pendingActivation` stays set so `handleScenePhaseChange`
-            // starts the decisive, independent Web API confirmation;
-            // `status` is left untouched here so no premature warning is
-            // shown.
-            logger.debug("App Remote activation result for request \(requestID.description, privacy: .public) was inconclusive — deferring to independent Web API confirmation.")
         case .ignorable:
             // PlaybackManager's own `playTask` guard already prevents this
             // from being reachable — nothing to surface.
@@ -327,20 +778,40 @@ final class PlaybackManager {
     /// Starts the bounded, rate-limit-aware Web API confirmation once
     /// Vinyl returns to the foreground after an App Remote activation
     /// handoff — independent of whether App Remote's own connection ever
-    /// establishes. Consumes `pendingActivation` immediately so a second
-    /// `.active` transition (e.g. `.active → .inactive → .active` churn)
-    /// can never start a duplicate confirmation task, and discards it
-    /// silently if a newer request has since superseded it.
+    /// establishes. One of three redundant triggers for the same
+    /// confirmation opportunity (see `applyPendingActivationSignal`);
+    /// physical-device testing (Phase 04B.2b.3) found a cold-start
+    /// `authorizeAndPlayURI` handoff doesn't always produce an observable
+    /// foreground-return transition at all (e.g. when Spotify was already
+    /// authorized and no visible app switch occurred), which is why this
+    /// can no longer be the *only* path that starts confirmation.
     func handleScenePhaseChange(_ phase: ScenePhase) {
-        guard phase == .active, let activation = pendingActivation else { return }
-        pendingActivation = nil
-        guard activation.requestID == currentRequestID else {
-            logger.debug("Discarding pending activation for superseded request \(activation.requestID.description, privacy: .public) on foreground return.")
-            return
-        }
-        logger.debug("Returned to foreground — starting independent Web API confirmation for request \(activation.requestID.description, privacy: .public).")
-        Task { [weak self] in
-            await self?.confirmWebAPIPlayback(requestID: activation.requestID, uri: activation.albumURI, title: activation.title, artistName: activation.artistName)
+        guard phase == .active else { return }
+        applyPendingActivationSignal(.foregroundReturn)
+    }
+
+    /// Applies one `PendingActivationSignal` to `pendingActivation` using
+    /// the pure, tested decision in `pendingActivationOutcome` — the
+    /// single place that consumes the slot, so whichever of the three
+    /// signals (foreground return, the App Remote activation call
+    /// returning, or an ambient corroborating player-state event) is
+    /// actually delivered first is the only one that starts confirmation;
+    /// the other two see an already-`nil` slot and no-op.
+    private func applyPendingActivationSignal(_ signal: PendingActivationSignal) {
+        let slot = pendingActivation.map { PendingActivationSlot(requestID: $0.requestID, albumURI: $0.context.albumURI) }
+        switch pendingActivationOutcome(for: signal, pending: slot, currentRequestID: currentRequestID) {
+        case .startConfirmation(let requestID):
+            guard let activation = pendingActivation else { return }
+            pendingActivation = nil
+            logger.debug("Pending activation resolved by signal \(String(describing: signal), privacy: .public) — starting independent Web API confirmation for request \(requestID.description, privacy: .public).")
+            Task { [weak self] in
+                await self?.confirmWebAPIPlayback(requestID: activation.requestID, context: activation.context)
+            }
+        case .discardSuperseded:
+            logger.debug("Discarding pending activation for superseded request on signal \(String(describing: signal), privacy: .public).")
+            pendingActivation = nil
+        case .ignore:
+            break
         }
     }
 
@@ -350,8 +821,9 @@ final class PlaybackManager {
     /// outside of a SwiftUI view body. Started once from `init` and runs
     /// for the lifetime of this manager, so an App Remote player-state
     /// event (from a connection the user may separately have, e.g. because
-    /// the no-device fallback above established one) still corroborates or
-    /// corrects `status` even though Web API is the primary transport.
+    /// the no-device fallback above established one) can still corroborate
+    /// an outstanding activation (see `reconcileWithAppRemoteState`) even
+    /// though Web API remains the sole authority for `status`.
     private func observeAppRemoteManager() {
         withObservationTracking {
             _ = appRemoteManager.playbackStatus
@@ -363,24 +835,25 @@ final class PlaybackManager {
         }
     }
 
-    /// Keeps `status` in sync with `appRemoteManager.playbackStatus` when
-    /// available — clears a stale `.rejected`/`.connectionUnavailable`/
-    /// `.unconfirmed` and propagates success rather than leaving `status`
-    /// stuck on a failure the user already saw while music kept playing
-    /// anyway. Only reacts when the reported *album* matches what was
-    /// actually requested (`trackingAlbumURI`, compared against
-    /// `snapshot.albumURI` — Phase 04B.1h corrects this to compare against
-    /// the track's own album URI rather than the weaker playback context
-    /// URI, matching the stronger signal `SpotifyAppRemoteManager` itself
-    /// already verifies against internally). Ambient Spotify activity
-    /// Vinyl never asked for is ignored, and this never starts a new
-    /// activation itself.
+    /// Reacts to an App Remote player-state event as, at most, a trigger
+    /// for independent Web API verification of an outstanding activation
+    /// — never as a direct source of truth for `status` (Phase 04B.2b.3).
+    /// Web API-confirmed playback state is the sole authority for
+    /// `PlaybackManager`; this bridge used to overwrite `status`
+    /// unconditionally for *any* player-state event matching the current
+    /// request's album, including late/ambient ones that arrived long
+    /// after a subsequent Web-API-confirmed pause/resume — which could
+    /// silently flip a correctly reconciled pause back to playing (the
+    /// verified root cause of the Phase 04B.2b.2 pause/resume
+    /// investigation). Now it only ever calls `applyPendingActivationSignal`,
+    /// which is a no-op whenever nothing is outstanding (including once a
+    /// request is already confirmed) or the event belongs to a different
+    /// album/request — so a late result can never downgrade or overwrite
+    /// newer confirmed playback or control state.
     private func reconcileWithAppRemoteState() {
-        guard let trackingAlbumURI else { return }
-        guard case .confirmed(let snapshot) = appRemoteManager.playbackStatus,
-              normalizedSpotifyURI(snapshot.albumURI) == trackingAlbumURI else { return }
-        logger.debug("Reconciled App Remote confirmation into PlaybackManager status for album URI: \(trackingAlbumURI, privacy: .public)")
-        status = .confirmed(NowPlayingAlbumInfo(albumTitle: snapshot.contextTitle, artistName: snapshot.artistName))
+        guard case .confirmed(let snapshot) = appRemoteManager.playbackStatus else { return }
+        logger.debug("App Remote player-state event observed — album: \(snapshot.albumURI, privacy: .public), track: \(snapshot.trackName, privacy: .public), isPaused: \(snapshot.isPaused, privacy: .public). Diagnostic only unless it corroborates an outstanding activation.")
+        applyPendingActivationSignal(.appRemoteCorroboration(reportedAlbumURI: snapshot.albumURI))
     }
     #endif
 }

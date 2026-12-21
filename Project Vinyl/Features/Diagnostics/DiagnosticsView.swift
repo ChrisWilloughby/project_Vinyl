@@ -152,6 +152,34 @@ struct DiagnosticsView: View {
                     return state.summary
                 }
             }
+
+            // Phase 04B.2b.2: independent pause/resume diagnostics — go
+            // straight through `service` (the same Web API client/rate-limit
+            // coordinator every other test on this screen already uses),
+            // bypassing `PlaybackManager.canUseControls` entirely and never
+            // touching App Remote, so a physical-device tester can pause or
+            // resume even when the production controls are reporting
+            // unavailable or unresponsive.
+            Button("Pause Playback (Web API)") {
+                run(title: "Pause (Web API)") {
+                    // `service` builds a fresh client on every access — captured
+                    // once so the status read below reflects this call, not a
+                    // brand new, never-used client instance.
+                    let currentService = service
+                    let activeDeviceID = lastDevices.first(where: { $0.isActive })?.id
+                    try await currentService.pausePlayback(deviceID: activeDeviceID)
+                    return "Pause command sent — HTTP status: \(currentService.lastHTTPStatusCode.map(String.init) ?? "unknown")."
+                }
+            }
+
+            Button("Resume Playback (Web API)") {
+                run(title: "Resume (Web API)") {
+                    let currentService = service
+                    let activeDeviceID = lastDevices.first(where: { $0.isActive })?.id
+                    try await currentService.resumePlayback(deviceID: activeDeviceID)
+                    return "Resume command sent — HTTP status: \(currentService.lastHTTPStatusCode.map(String.init) ?? "unknown")."
+                }
+            }
         }
     }
 
