@@ -126,6 +126,19 @@ private func spotifyAPIErrorReason(_ error: Error) -> String {
     }
 }
 
+/// A neutral snapshot of playback Spotify reports happening outside the
+/// album Vinyl most recently confirmed — surfaced by live synchronization
+/// (Phase 04B.2c) so Now Playing never keeps displaying a stale album's
+/// artwork/metadata as though it still matched once Spotify reports
+/// playback elsewhere. Deliberately carries no album-level fields (artwork,
+/// album title) since none can be trusted to belong to whatever this
+/// context actually is.
+struct ExternalPlaybackSnapshot: Equatable {
+    let contextURI: String?
+    let trackTitle: String?
+    let isPlaying: Bool
+}
+
 /// What Now Playing should actually render — derived from `PlaybackManager`'s
 /// own state rather than read off `status` directly, since the last
 /// *confirmed* album must keep displaying while a newer request is still in
@@ -134,6 +147,9 @@ enum NowPlayingDisplayState: Equatable {
     case empty
     case awaitingConfirmation
     case confirmed(NowPlayingAlbumInfo)
+    /// Spotify is confirmed (via live synchronization) to be playing
+    /// outside the album Vinyl last confirmed — see `ExternalPlaybackSnapshot`.
+    case external(ExternalPlaybackSnapshot)
 }
 
 /// Everything the UI needs to know about an in-flight or completed "Play
@@ -185,12 +201,18 @@ final class PlaybackManager {
         didSet {
             // The single point where a new confirmation is captured — every
             // confirmation path (Web API, App Remote activation, App Remote
-            // reconciliation) sets `status` rather than this directly, so
-            // Now Playing always has the latest confirmed album/track even
-            // after `status` itself has since moved on to a newer, not-yet-
-            // confirmed request.
+            // reconciliation, scheduled synchronization) sets `status`
+            // rather than this directly, so Now Playing always has the
+            // latest confirmed album/track even after `status` itself has
+            // since moved on to a newer, not-yet-confirmed request.
             if case .confirmed(let info) = status {
                 lastConfirmedInfo = info
+                // Anchors `secondsUntilExpectedTrackEnd`'s elapsed-time
+                // projection — recorded every time a fresh position is
+                // confirmed, from whichever source (Web API, controls, or
+                // periodic synchronization).
+                lastKnownPlaybackTimestamp = Date()
+                ensureSyncLoopRunning()
             }
         }
     }
@@ -206,6 +228,43 @@ final class PlaybackManager {
     /// or replaces what's displayed until the new request is itself
     /// confirmed.
     private(set) var lastConfirmedInfo: NowPlayingAlbumInfo?
+
+    /// Set by live synchronization (Phase 04B.2c) whenever Spotify reports
+    /// playback outside the album in `lastConfirmedInfo` — `nowPlayingDisplayState`
+    /// prefers this over `lastConfirmedInfo` whenever it's non-nil, so Now
+    /// Playing never keeps showing a stale album as though it still
+    /// matched. Cleared the moment synchronization next observes playback
+    /// back within the confirmed album, and whenever a brand-new
+    /// `playAlbum` request begins.
+    private(set) var externalPlayback: ExternalPlaybackSnapshot?
+
+    /// The confirmed album's complete cached track listing, as supplied to
+    /// the current (or most recently confirmed) `playAlbum` call — exposed
+    /// so Now Playing can lay out the album-level progress timeline (Phase
+    /// 04B.2d) without `PlaybackManager` taking on any SwiftUI/presentation
+    /// responsibility of its own. Empty whenever no track listing was known
+    /// at request time (e.g. an album whose details were never fetched) —
+    /// callers must treat that as "unavailable", never fabricate a
+    /// timeline from it.
+    var currentAlbumTracks: [PlaybackTrackReference] {
+        lastRequestContext?.expectedTracks ?? []
+    }
+
+    /// Anchor for Phase 04B.2d's local position projection — the playback
+    /// position `lastConfirmedInfo` reported, paired with the wall-clock
+    /// time it was confirmed at. `nil` whenever no position has ever been
+    /// confirmed (e.g. nothing has played yet).
+    var playbackPositionAnchor: PlaybackPositionAnchor? {
+        guard let lastConfirmedInfo, let positionMs = lastConfirmedInfo.playbackPositionMs, let lastKnownPlaybackTimestamp else {
+            return nil
+        }
+        return PlaybackPositionAnchor(
+            positionMs: positionMs,
+            timestamp: lastKnownPlaybackTimestamp,
+            isPlaying: lastConfirmedInfo.isPlaying,
+            trackDurationMs: lastConfirmedInfo.trackDurationMs
+        )
+    }
 
     private let service: SpotifyService
     /// The most recent `playAlbum` request's full context — lets a control
@@ -232,6 +291,35 @@ final class PlaybackManager {
     private static let webAPIConfirmationDelayNanoseconds: UInt64 = 700_000_000
     private static let controlReconciliationAttempts = 2
     private static let controlReconciliationDelayNanoseconds: UInt64 = 400_000_000
+    private static let syncMinimumDelaySeconds: TimeInterval = 2
+    private static let syncTrackEndBufferSeconds: TimeInterval = 1.5
+
+    // MARK: - Live synchronization (Phase 04B.2c)
+
+    /// The single recurring synchronization loop — started the first time a
+    /// request is confirmed, suspended while backgrounded, cancelled when a
+    /// new `playAlbum` request supersedes the session it was tracking.
+    /// `ensureSyncLoopRunning`/`restartSyncLoop`/`stopSyncLoop` are the only
+    /// places that touch this, so at most one loop is ever running.
+    private var syncLoopTask: Task<Void, Never>?
+    /// Incremented every time the loop is (re)started or stopped — lets a
+    /// loop iteration that notices its own cancellation after the fact
+    /// decide (via `shouldClearSyncLoopTask`) whether it's still the
+    /// current loop before clearing `syncLoopTask`, so a stale loop can
+    /// never nil out a newer one's task handle.
+    private var syncGeneration = 0
+    /// Re-anchored every time authoritative Web API state arrives
+    /// (confirmation, control reconciliation, or scheduled synchronization —
+    /// every path that sets `status = .confirmed` goes through the same
+    /// `didSet`). `private(set)` so `playbackPositionAnchor` (Phase 04B.2d)
+    /// can expose it for local position projection without any consumer
+    /// mutating it directly.
+    private(set) var lastKnownPlaybackTimestamp: Date?
+    /// Which primary destination is currently visible — fed by
+    /// `updateVisibleScreen`, called from `VinylAppShell` on tab-selection
+    /// change (all three destinations stay mounted simultaneously, so this
+    /// can't be derived from any view's own appear/disappear lifecycle).
+    private var visibleScreen: PlaybackSyncVisibleScreen = .other
 
     #if canImport(SpotifyiOS)
     init(authManager: SpotifyAuthManager, appRemoteManager: SpotifyAppRemoteManager) {
@@ -255,6 +343,9 @@ final class PlaybackManager {
     /// confirmed request is in flight), otherwise whether a first-ever
     /// confirmation is still pending or nothing has been requested at all.
     var nowPlayingDisplayState: NowPlayingDisplayState {
+        if let externalPlayback {
+            return .external(externalPlayback)
+        }
         if let lastConfirmedInfo {
             return .confirmed(lastConfirmedInfo)
         }
@@ -283,7 +374,14 @@ final class PlaybackManager {
     /// (`controlTask`) already in flight. The Now Playing controls are
     /// disabled whenever this is `false`.
     var canUseControls: Bool {
-        canUsePlaybackControls(isCurrentRequestConfirmed: isCurrentRequestConfirmed, isControlInFlight: controlTask != nil)
+        // While Spotify is reporting playback outside the confirmed album,
+        // there's no reliable album/track context left to act on — e.g.
+        // `canSkipToNext`'s album-boundary check would still be evaluating
+        // against the *previous* album's cached track listing. Controls
+        // stay disabled until synchronization next reconciles within-album
+        // playback (or a new `playAlbum` request starts a fresh session).
+        guard externalPlayback == nil else { return false }
+        return canUsePlaybackControls(isCurrentRequestConfirmed: isCurrentRequestConfirmed, isControlInFlight: controlTask != nil)
     }
 
     /// Whether the next-track control is safe to use — `false` only when
@@ -347,7 +445,7 @@ final class PlaybackManager {
             logger.debug("playAlbum dispatch source: ignored — a playTask is already in flight for request \(self.currentRequestID?.description ?? "?", privacy: .public).")
             return currentRequestID ?? requestID
         }
-        guard !isReplayOfConfirmedAlbum(requestedAlbumURI: uri, lastConfirmedAlbumURI: lastConfirmedInfo?.albumURI) else {
+        guard externalPlayback != nil || !isReplayOfConfirmedAlbum(requestedAlbumURI: uri, lastConfirmedAlbumURI: lastConfirmedInfo?.albumURI) else {
             // Phase 04B.2b.1 fix: the Album Sleeve's "Play Album" button is
             // never disabled once a session is already confirmed (so the
             // user can still reach it by browsing back to it) — without
@@ -356,6 +454,13 @@ final class PlaybackManager {
             // Spotify application handoff if the active device had since
             // gone idle. Pause/resume/skip belong to the dedicated
             // controls instead.
+            //
+            // Phase 04B.2c addition: this no-op guard is skipped entirely
+            // once live synchronization has flagged playback as external
+            // (`externalPlayback != nil`) — `lastConfirmedInfo.albumURI`
+            // still names the album Vinyl last confirmed, but Spotify has
+            // since drifted elsewhere, so treating a fresh tap as a replay
+            // would leave the button permanently inert for that album.
             logger.debug("playAlbum dispatch source: ignored — requested album matches the already-confirmed current request \(self.currentRequestID?.description ?? "?", privacy: .public); use pause/resume/skip controls instead.")
             return currentRequestID ?? requestID
         }
@@ -372,6 +477,11 @@ final class PlaybackManager {
         currentRequestID = requestID
         status = .starting
         lastRequestContext = context
+        externalPlayback = nil
+        // A new request supersedes whatever the sync loop was tracking —
+        // it will restart on its own once this request is confirmed (see
+        // `status`'s `didSet`), against the new request's own context.
+        stopSyncLoop()
         logger.debug("playTask created for request \(requestID.description, privacy: .public).")
         playTask = Task { [weak self] in
             await self?.performPlayAlbum(requestID: requestID, context: context)
@@ -580,6 +690,163 @@ final class PlaybackManager {
         logger.debug("Reconciliation outcome — status after: \(String(describing: self.status), privacy: .public), lastConfirmedInfo.isPlaying after: \(self.lastConfirmedInfo?.isPlaying.description ?? "nil", privacy: .public).")
     }
 
+    // MARK: - Live synchronization (Phase 04B.2c)
+
+    /// Called by `VinylAppShell` whenever the selected tab changes — all
+    /// three primary destinations stay mounted simultaneously, so this is
+    /// the only reliable signal for "Now Playing is actually visible right
+    /// now" (see `PlaybackSyncVisibleScreen`). Reschedules the loop's
+    /// current sleep (without forcing an extra network fetch) so a faster
+    /// cadence takes effect promptly after switching to Now Playing, rather
+    /// than waiting out whatever slower interval was already in progress.
+    func updateVisibleScreen(_ screen: PlaybackSyncVisibleScreen) {
+        guard screen != visibleScreen else { return }
+        visibleScreen = screen
+        guard syncLoopTask != nil else { return }
+        restartSyncLoop(runImmediately: false)
+    }
+
+    /// Starts the synchronization loop the first time a session is
+    /// confirmed — a no-op if one is already running, so this can be
+    /// called unconditionally from `status`'s `didSet` without ever
+    /// producing a duplicate loop.
+    private func ensureSyncLoopRunning() {
+        guard syncLoopTask == nil else { return }
+        syncGeneration += 1
+        let generation = syncGeneration
+        logger.debug("Starting live playback synchronization loop (generation \(generation, privacy: .public)).")
+        syncLoopTask = Task { [weak self] in
+            await self?.runSyncLoop(generation: generation, runFirstImmediately: false)
+        }
+    }
+
+    /// Cancels whatever loop is currently running (if any) and starts a
+    /// fresh one — used both to coalesce a visibility-driven interval
+    /// change and to force an immediate verification on foreground return.
+    /// A no-op once nothing is confirmed yet, since there's nothing to
+    /// synchronize.
+    private func restartSyncLoop(runImmediately: Bool) {
+        guard lastConfirmedInfo != nil else { return }
+        syncLoopTask?.cancel()
+        syncGeneration += 1
+        let generation = syncGeneration
+        syncLoopTask = Task { [weak self] in
+            await self?.runSyncLoop(generation: generation, runFirstImmediately: runImmediately)
+        }
+    }
+
+    /// Cancels the loop outright with nothing scheduled to replace it —
+    /// used both when the app backgrounds (Phase 04B.2c §1) and when a new
+    /// `playAlbum` request supersedes whatever session the loop was
+    /// tracking. The loop restarts on its own (via `ensureSyncLoopRunning`)
+    /// once a session is confirmed again.
+    private func stopSyncLoop() {
+        guard syncLoopTask != nil else { return }
+        logger.debug("Stopping live playback synchronization loop.")
+        syncLoopTask?.cancel()
+        syncLoopTask = nil
+        syncGeneration += 1
+    }
+
+    /// The loop itself: sleep for an adaptively computed interval, then run
+    /// one synchronization fetch, repeating until cancelled. Never retries
+    /// aggressively — every delay is computed fresh each iteration from the
+    /// latest known state (visible screen, playing/paused, proximity to an
+    /// expected track transition, and any active rate-limit cooldown), so a
+    /// single long-running loop naturally adapts rather than needing to be
+    /// torn down and rebuilt for every state change.
+    private func runSyncLoop(generation: Int, runFirstImmediately: Bool) async {
+        var skipSleep = runFirstImmediately
+        while !Task.isCancelled {
+            if !skipSleep {
+                let delay = currentSyncDelaySeconds()
+                try? await Task.sleep(nanoseconds: UInt64(max(delay, 0.1) * 1_000_000_000))
+            }
+            skipSleep = false
+            guard !Task.isCancelled else { break }
+            await performScheduledSync()
+        }
+        guard shouldClearSyncLoopTask(taskGeneration: generation, currentGeneration: syncGeneration) else { return }
+        syncLoopTask = nil
+    }
+
+    /// Computes how long the loop should sleep before its next
+    /// synchronization fetch — see `playbackSyncBaseInterval`,
+    /// `nextPlaybackSyncDelaySeconds`, and `playbackSyncDelayRespectingCooldown`,
+    /// the pure functions this combines.
+    private func currentSyncDelaySeconds() -> TimeInterval {
+        let isPlaying = externalPlayback?.isPlaying ?? lastConfirmedInfo?.isPlaying ?? false
+        let baseInterval = playbackSyncBaseInterval(visibleScreen: visibleScreen, isPlaying: isPlaying)
+
+        // The targeted track-transition check only makes sense while
+        // displaying the confirmed album's own track metadata — not while
+        // showing an external-playback snapshot, whose duration/position
+        // (still `lastConfirmedInfo`'s, from before going external) no
+        // longer describes whatever's actually playing.
+        let transitionSeconds: TimeInterval? = externalPlayback == nil
+            ? secondsUntilExpectedTrackEnd(
+                isPlaying: lastConfirmedInfo?.isPlaying ?? false,
+                playbackPositionMs: lastConfirmedInfo?.playbackPositionMs,
+                trackDurationMs: lastConfirmedInfo?.trackDurationMs,
+                elapsedSinceLastKnownPositionSeconds: lastKnownPlaybackTimestamp.map { Date().timeIntervalSince($0) } ?? 0
+            )
+            : nil
+
+        let adaptiveDelay = nextPlaybackSyncDelaySeconds(
+            baseIntervalSeconds: baseInterval,
+            secondsUntilExpectedTrackEnd: transitionSeconds,
+            minimumDelaySeconds: Self.syncMinimumDelaySeconds,
+            trackEndBufferSeconds: Self.syncTrackEndBufferSeconds
+        )
+        return playbackSyncDelayRespectingCooldown(computedDelaySeconds: adaptiveDelay, cooldownUntil: SpotifyRateLimitCoordinator.cooldownUntil)
+    }
+
+    /// One synchronization fetch — reuses the same Web API playback-state
+    /// endpoint and `applyReconciledState` merge every other confirmation/
+    /// reconciliation path already uses, so this never duplicates that
+    /// logic. Web API remains the sole authority for confirmed state; this
+    /// never activates Spotify or issues any playback command — read-only,
+    /// always.
+    private func performScheduledSync() async {
+        guard let requestID = currentRequestID, let lastRequestContext else { return }
+        guard shouldPerformScheduledSync(isControlCommandInFlight: controlTask != nil, isPlaybackRequestInFlight: playTask != nil) else {
+            logger.debug("Scheduled sync skipped for request \(requestID.description, privacy: .public) — a command is already in flight.")
+            return
+        }
+
+        do {
+            let state = try await service.fetchCurrentPlaybackState()
+            guard requestID == currentRequestID else {
+                logger.debug("Discarding scheduled sync result — superseded by a newer request.")
+                return
+            }
+            guard let state else {
+                logger.debug("Scheduled sync: no playback state reported — leaving last confirmed state as-is.")
+                return
+            }
+
+            switch playbackSyncOutcome(
+                currentAlbumURI: lastRequestContext.albumURI,
+                reportedContextURI: state.context?.uri,
+                reportedTrackTitle: state.item?.name,
+                isPlaying: state.isPlaying
+            ) {
+            case .reconcileWithinAlbum:
+                externalPlayback = nil
+                applyReconciledState(state)
+            case .markExternal(let contextURI, let trackTitle, let isPlaying):
+                logger.debug("Scheduled sync detected external playback context: \(contextURI ?? "unknown", privacy: .public), track: \(trackTitle ?? "unknown", privacy: .public).")
+                externalPlayback = ExternalPlaybackSnapshot(contextURI: contextURI, trackTitle: trackTitle, isPlaying: isPlaying)
+            case .ignore:
+                break
+            }
+        } catch SpotifyAPIError.rateLimitCooldown {
+            logger.debug("Scheduled sync skipped — rate-limit cooldown active.")
+        } catch {
+            logger.error("Scheduled sync fetch failed (non-fatal, last confirmed state preserved): \(spotifyAPIErrorReason(error), privacy: .public)")
+        }
+    }
+
     /// Web API first, always — it needs no App Remote connection and
     /// already handles the common case (an active device) reliably. App
     /// Remote activation is invoked only when Spotify explicitly reports
@@ -786,8 +1053,26 @@ final class PlaybackManager {
     /// authorized and no visible app switch occurred), which is why this
     /// can no longer be the *only* path that starts confirmation.
     func handleScenePhaseChange(_ phase: ScenePhase) {
-        guard phase == .active else { return }
-        applyPendingActivationSignal(.foregroundReturn)
+        switch phase {
+        case .active:
+            applyPendingActivationSignal(.foregroundReturn)
+            // Phase 04B.2c §1/§2: immediate verification on foreground
+            // return — a no-op if nothing's confirmed yet (nothing to
+            // verify), and otherwise coalesces with/replaces whatever
+            // sleep the loop (if still running) was already in.
+            guard lastConfirmedInfo != nil else { return }
+            logger.debug("Foreground return — triggering immediate live synchronization verification.")
+            restartSyncLoop(runImmediately: true)
+        case .background:
+            // Phase 04B.2c §1: no background polling or keepalive — the
+            // loop restarts on its own via `ensureSyncLoopRunning` the next
+            // time `status` is confirmed after returning to the
+            // foreground, or immediately above if a session was already
+            // confirmed.
+            stopSyncLoop()
+        default:
+            break
+        }
     }
 
     /// Applies one `PendingActivationSignal` to `pendingActivation` using

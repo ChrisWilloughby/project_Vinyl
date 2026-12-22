@@ -353,3 +353,132 @@ func pendingActivationOutcome(
         return .startConfirmation(requestID: pending.requestID)
     }
 }
+
+// MARK: - Live playback synchronization (Phase 04B.2c)
+
+/// Which of the app's three primary destinations is currently on screen —
+/// all three stay mounted simultaneously (`VinylAppShell` only toggles
+/// opacity/hit-testing), so this is driven by `VinylTabSelection.selection`
+/// rather than any view's appear/disappear lifecycle. `PlaybackManager`
+/// never imports SwiftUI's tab-selection type directly; `VinylAppShell`
+/// translates the raw selection into this instead.
+enum PlaybackSyncVisibleScreen: Equatable {
+    case nowPlaying
+    case other
+}
+
+/// The adaptive base synchronization interval (Phase 04B.2c §2) — 10s only
+/// while Now Playing is both visible and actually playing; every other
+/// combination (Collection/Discover visible, or Now Playing visible but
+/// paused) uses the slower 30s cadence. Does not yet account for an
+/// upcoming track transition — see `nextPlaybackSyncDelaySeconds`, which
+/// combines this with that.
+func playbackSyncBaseInterval(visibleScreen: PlaybackSyncVisibleScreen, isPlaying: Bool) -> TimeInterval {
+    (visibleScreen == .nowPlaying && isPlaying) ? 10 : 30
+}
+
+/// Estimated seconds remaining in the current track, projected forward from
+/// the last *known* position fetch using elapsed wall-clock time — `nil`
+/// whenever that projection isn't meaningful (not playing, or duration/
+/// position were never resolved), so a caller can treat `nil` as "no
+/// targeted transition check available" rather than "track is ending now".
+func secondsUntilExpectedTrackEnd(
+    isPlaying: Bool,
+    playbackPositionMs: Int?,
+    trackDurationMs: Int?,
+    elapsedSinceLastKnownPositionSeconds: TimeInterval
+) -> TimeInterval? {
+    guard isPlaying, let playbackPositionMs, let trackDurationMs, trackDurationMs > 0 else { return nil }
+    let estimatedPositionMs = Double(playbackPositionMs) + elapsedSinceLastKnownPositionSeconds * 1000
+    return (Double(trackDurationMs) - estimatedPositionMs) / 1000
+}
+
+/// Combines the adaptive base interval with a targeted one-shot check timed
+/// to land just after the current track is expected to end (Phase 04B.2c
+/// §2's "near an expected track transition" requirement) — whichever is
+/// *sooner* wins, so an upcoming transition is never missed for up to the
+/// full base interval, but an unknown/implausible transition never produces
+/// a shorter-than-base delay either. `minimumDelaySeconds` is a floor
+/// applied only to the targeted check, so a track reported as already at
+/// (or past) its end can't drive this into a tight busy-loop.
+func nextPlaybackSyncDelaySeconds(
+    baseIntervalSeconds: TimeInterval,
+    secondsUntilExpectedTrackEnd: TimeInterval?,
+    minimumDelaySeconds: TimeInterval = 2,
+    trackEndBufferSeconds: TimeInterval = 1.5
+) -> TimeInterval {
+    guard let secondsUntilExpectedTrackEnd else { return baseIntervalSeconds }
+    let targeted = max(secondsUntilExpectedTrackEnd + trackEndBufferSeconds, minimumDelaySeconds)
+    return min(baseIntervalSeconds, targeted)
+}
+
+/// Extends a computed delay to respect an active rate-limit cooldown —
+/// reusing the same centralized `SpotifyRateLimitCoordinator` deadline every
+/// other Web API caller already honors, so scheduled synchronization can
+/// never itself retry into (or through) an active cooldown. Never
+/// *shortens* the computed delay — a cooldown that has already passed (or
+/// doesn't exist) leaves the normal adaptive delay untouched.
+func playbackSyncDelayRespectingCooldown(
+    computedDelaySeconds: TimeInterval,
+    cooldownUntil: Date?,
+    now: Date = .now
+) -> TimeInterval {
+    guard let cooldownUntil else { return computedDelaySeconds }
+    return max(computedDelaySeconds, cooldownUntil.timeIntervalSince(now))
+}
+
+/// What one scheduled synchronization fetch should do with the freshly
+/// reported Web API playback state — pure decision factored out of
+/// `PlaybackManager.performScheduledSync` so the album-context rule (Phase
+/// 04B.2c §3: never display a previous album's metadata as though it still
+/// matches once Spotify reports playback elsewhere) is directly testable.
+enum PlaybackSyncOutcome: Equatable {
+    /// The reported context still matches the confirmed album — merge the
+    /// fresh track/position/playing state via the existing reconciliation
+    /// path, exactly as a control command's own reconciliation does.
+    case reconcileWithinAlbum
+    /// Spotify is actively playing something outside the confirmed album
+    /// (or reported no context at all for actively-playing audio) — Now
+    /// Playing should show a neutral external-playback state rather than
+    /// the previous album's now-stale artwork/metadata.
+    case markExternal(contextURI: String?, trackTitle: String?, isPlaying: Bool)
+    /// Ambiguous (e.g. paused with no/mismatched context) — never
+    /// confident enough to either reconcile or declare external; leave
+    /// whatever's currently displayed untouched.
+    case ignore
+}
+
+func playbackSyncOutcome(
+    currentAlbumURI: String,
+    reportedContextURI: String?,
+    reportedTrackTitle: String?,
+    isPlaying: Bool
+) -> PlaybackSyncOutcome {
+    if let reportedContextURI, normalizedSpotifyURI(reportedContextURI) == normalizedSpotifyURI(currentAlbumURI) {
+        return .reconcileWithinAlbum
+    }
+    guard isPlaying else { return .ignore }
+    return .markExternal(contextURI: reportedContextURI, trackTitle: reportedTrackTitle, isPlaying: true)
+}
+
+/// Whether a scheduled synchronization fetch should even be attempted right
+/// now — `false` whenever a control command or a brand-new `playAlbum`
+/// request is already in flight, so periodic synchronization can never race
+/// a command's own reconciliation (Phase 04B.2c §2/§4: "do not allow
+/// periodic synchronization to interfere with playback command execution
+/// or existing command reconciliation").
+func shouldPerformScheduledSync(isControlCommandInFlight: Bool, isPlaybackRequestInFlight: Bool) -> Bool {
+    !isControlCommandInFlight && !isPlaybackRequestInFlight
+}
+
+/// Whether a just-finished synchronization loop iteration may clear
+/// `PlaybackManager`'s own task handle — `false` whenever a newer loop
+/// (identified by a higher generation token) has since been started,
+/// mirroring the same stale-callback-can't-clear-newer-state pattern
+/// `shouldApplyControlReconciliation` already uses for control commands.
+/// Without this, a cancelled loop noticing its own cancellation
+/// asynchronously could nil out a *different*, newly-started loop's task
+/// reference.
+func shouldClearSyncLoopTask(taskGeneration: Int, currentGeneration: Int) -> Bool {
+    taskGeneration == currentGeneration
+}

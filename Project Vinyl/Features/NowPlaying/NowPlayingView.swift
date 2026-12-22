@@ -14,6 +14,12 @@ struct NowPlayingView: View {
             switch playbackManager.nowPlayingDisplayState {
             case .confirmed(let info):
                 confirmedLayout(info)
+            case .external(let snapshot):
+                placeholderLayout(
+                    title: "Playing Elsewhere",
+                    message: snapshot.trackTitle.map { "Spotify is now playing \"\($0)\" outside Vinyl." } ?? "Spotify is playing something outside Vinyl.",
+                    showsProgress: false
+                )
             case .awaitingConfirmation:
                 placeholderLayout(
                     title: "Starting Playback",
@@ -66,6 +72,14 @@ struct NowPlayingView: View {
                         .foregroundStyle(VinylColor.secondaryText)
                         .padding(.top, VinylSpacing.xxs)
                 }
+
+                VinylAlbumProgressView(
+                    tracks: playbackManager.currentAlbumTracks,
+                    confirmedTrackID: info.trackID,
+                    discNumber: info.discNumber,
+                    trackNumber: info.trackNumber,
+                    anchor: playbackManager.playbackPositionAnchor
+                )
 
                 playbackControls(info)
             }

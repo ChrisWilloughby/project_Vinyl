@@ -37,6 +37,11 @@ struct VinylAppShell: View {
     // stack — e.g. the Album Sleeve, after starting playback — can switch
     // the active tab itself.
     @Environment(VinylTabSelection.self) private var tabSelection
+    // Phase 04B.2c: tab selection is the only reliable "Now Playing is
+    // actually visible" signal, since all three destinations below stay
+    // mounted simultaneously — live synchronization's adaptive interval
+    // can't be driven by any one destination view's own appear/disappear.
+    @Environment(PlaybackManager.self) private var playbackManager
 
     var body: some View {
         @Bindable var tabSelection = tabSelection
@@ -56,6 +61,14 @@ struct VinylAppShell: View {
                 selection: $tabSelection.selection
             )
         }
+        .onAppear { updateVisibleScreen(for: tabSelection.selection) }
+        .onChange(of: tabSelection.selection) { _, newValue in
+            updateVisibleScreen(for: newValue)
+        }
+    }
+
+    private func updateVisibleScreen(for selection: String) {
+        playbackManager.updateVisibleScreen(selection == VinylDestination.nowPlaying.rawValue ? .nowPlaying : .other)
     }
 
     @ViewBuilder
