@@ -67,6 +67,22 @@ struct AlbumPlaybackTimelineTests {
         #expect(timeline?.normalizedTrackStarts == [0, 0.25])
     }
 
+    @Test func aSingleZeroDurationTrackAmongValidOnesDoesNotShiftLaterBoundaries() {
+        // One malformed (zero-duration) track shouldn't corrupt the
+        // cumulative starts of the tracks around it — it simply occupies
+        // no span of its own, rather than fabricating a duration or
+        // discarding the whole timeline (only an *all*-zero listing does
+        // that, per `allZeroDurationTracksProduceNoTimeline`).
+        let tracks = [
+            track("a", track: 1, durationMs: 100_000),
+            track("b", track: 2, durationMs: 0),
+            track("c", track: 3, durationMs: 100_000)
+        ]
+        let timeline = buildAlbumTimeline(tracks: tracks)
+        #expect(timeline?.tracks.map(\.cumulativeStartMs) == [0, 100_000, 100_000])
+        #expect(timeline?.totalDurationMs == 200_000)
+    }
+
     // MARK: - resolveCurrentTrackIndex
 
     @Test func resolvesByConfirmedTrackIDFirst() {
@@ -309,5 +325,39 @@ struct AlbumPlaybackTimelineTests {
         let newAlbumProgress = resolveAlbumPlaybackProgress(tracks: albumTwoTracks, confirmedTrackID: "b1", discNumber: nil, trackNumber: nil, projectedTrackPositionMs: 0)
         #expect(newAlbumProgress?.totalDurationMs == 300_000)
         #expect(newAlbumProgress?.totalTracks == 1)
+    }
+
+    // MARK: - albumProgressMarkerZone (track boundary marker presentation)
+
+    @Test func boundaryBeforeCurrentProgressIsInTheFilledZone() {
+        #expect(albumProgressMarkerZone(forBoundaryAt: 0.25, normalizedProgress: 0.5) == .filled)
+    }
+
+    @Test func boundaryAfterCurrentProgressIsInTheUnfilledZone() {
+        #expect(albumProgressMarkerZone(forBoundaryAt: 0.75, normalizedProgress: 0.5) == .unfilled)
+    }
+
+    @Test func boundaryExactlyAtTheFillEdgeIsTreatedAsUnfilled() {
+        // Not yet reached — the fill hasn't passed this boundary, it has
+        // just arrived at it.
+        #expect(albumProgressMarkerZone(forBoundaryAt: 0.5, normalizedProgress: 0.5) == .unfilled)
+    }
+
+    @Test func everyInternalBoundaryOfAMultiTrackAlbumResolvesToACorrectZone() {
+        // End-to-end: a four-track album, midway through track 2, should
+        // report track 1's boundary as filled and tracks 3 and 4's
+        // boundaries as unfilled — exactly what a renderer needs to color
+        // each marker so it stays visible against its own background.
+        let tracks = [
+            track("a", track: 1, durationMs: 100_000),
+            track("b", track: 2, durationMs: 100_000),
+            track("c", track: 3, durationMs: 100_000),
+            track("d", track: 4, durationMs: 100_000)
+        ]
+        let progress = resolveAlbumPlaybackProgress(tracks: tracks, confirmedTrackID: "b", discNumber: nil, trackNumber: nil, projectedTrackPositionMs: 50_000)!
+        let zones = progress.normalizedTrackBoundaries
+            .filter { $0 > 0 && $0 < 1 }
+            .map { albumProgressMarkerZone(forBoundaryAt: $0, normalizedProgress: progress.normalizedProgress) }
+        #expect(zones == [.filled, .unfilled, .unfilled])
     }
 }

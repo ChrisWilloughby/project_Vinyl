@@ -244,3 +244,22 @@ func albumProgressDisplay(
         isAlbumLevel: false
     )
 }
+
+// MARK: - Track boundary marker presentation
+
+/// Which side of the progress indicator's fill edge a track boundary
+/// marker falls on — a renderer needs this because no single flat color
+/// has enough contrast against both the bright filled segment and the
+/// near-black unfilled one; `.filled` markers need a dark tone, `.unfilled`
+/// markers need a light tone.
+enum AlbumProgressMarkerZone: Equatable {
+    case filled
+    case unfilled
+}
+
+/// Classifies one normalized track boundary position against the current
+/// normalized playback progress. A boundary exactly at the fill edge is
+/// treated as `.unfilled` (not yet reached) rather than `.filled`.
+func albumProgressMarkerZone(forBoundaryAt position: Double, normalizedProgress: Double) -> AlbumProgressMarkerZone {
+    position < normalizedProgress ? .filled : .unfilled
+}

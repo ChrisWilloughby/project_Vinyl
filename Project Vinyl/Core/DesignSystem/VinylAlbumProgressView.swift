@@ -1,4 +1,5 @@
 import SwiftUI
+import os
 
 /// Album-level (or, when complete track metadata isn't available,
 /// track-level) playback progress — Phase 04B.2d. Read-only: no seeking,
@@ -20,6 +21,8 @@ struct VinylAlbumProgressView: View {
     let anchor: PlaybackPositionAnchor?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private let logger = Logger(subsystem: "com.projectvinyl.app", category: "AlbumProgress")
 
     var body: some View {
         if let anchor {
@@ -58,6 +61,7 @@ struct VinylAlbumProgressView: View {
             fallbackTrackDurationMs: anchor.trackDurationMs
         ) {
             progressLayout(display)
+                .logAlbumProgressDiagnostics(display, tracks: tracks, logger: logger)
         }
     }
 
@@ -111,8 +115,11 @@ struct VinylAlbumProgressView: View {
     }
 
     /// The progress indicator itself plus its track boundary markers.
-    /// Markers are rendered as thin notches in the background color — not
-    /// as separate views that could be mistaken for tappable controls, and
+    /// Markers are rendered as thin notches, overlaid *outside* the
+    /// capsule's own clip so they can extend slightly above and below it,
+    /// and colored per-marker (dark over the filled segment, light over
+    /// the unfilled segment) so they stay visible against both — not as
+    /// separate views that could be mistaken for tappable controls, and
     /// not exposed individually to accessibility at all, since the parent
     /// `progressLayout` already collapses this entire region into a single
     /// accessibility element (`.accessibilityElement(children: .ignore)`).
@@ -120,6 +127,8 @@ struct VinylAlbumProgressView: View {
     private func progressBar(_ display: AlbumProgressDisplay) -> some View {
         GeometryReader { geometry in
             let width = geometry.size.width
+            let barHeight = geometry.size.height
+
             ZStack(alignment: .leading) {
                 Capsule()
                     .fill(VinylColor.surfaceOverlay)
@@ -128,18 +137,33 @@ struct VinylAlbumProgressView: View {
                     .fill(VinylColor.accent)
                     .frame(width: width * display.normalizedProgress)
                     .animation(reduceMotion ? nil : .linear(duration: 1), value: display.normalizedProgress)
-
+            }
+            .clipShape(Capsule())
+            .overlay(alignment: .leading) {
                 ForEach(Array(display.normalizedTrackBoundaries.enumerated()), id: \.offset) { _, position in
                     if position > 0 && position < 1 {
-                        Rectangle()
-                            .fill(VinylColor.background)
-                            .frame(width: 2)
+                        Capsule()
+                            .fill(markerColor(forBoundaryAt: position, normalizedProgress: display.normalizedProgress))
+                            .frame(width: 2, height: barHeight + 4)
                             .offset(x: width * position - 1)
                     }
                 }
             }
         }
-        .clipShape(Capsule())
+    }
+
+    /// Maps a boundary's resolved zone (see `albumProgressMarkerZone` in
+    /// `AlbumPlaybackTimeline.swift`) to the design-system color that reads
+    /// clearly against that zone's background — dark over the bright
+    /// `accent` fill, a dimmed light tone over the near-black
+    /// `surfaceOverlay`.
+    private func markerColor(forBoundaryAt position: Double, normalizedProgress: Double) -> Color {
+        switch albumProgressMarkerZone(forBoundaryAt: position, normalizedProgress: normalizedProgress) {
+        case .filled:
+            VinylColor.background
+        case .unfilled:
+            VinylColor.secondaryText.opacity(0.6)
+        }
     }
 
     private func formattedDuration(_ ms: Int) -> String {
@@ -147,6 +171,45 @@ struct VinylAlbumProgressView: View {
         let minutes = totalSeconds / 60
         let seconds = totalSeconds % 60
         return String(format: "%d:%02d", minutes, seconds)
+    }
+}
+
+#if DEBUG
+/// Diagnostic snapshot for identifying which display mode rendered and
+/// how many tracks/boundaries it resolved — logged only on genuine change
+/// (not every per-second `TimelineView` tick) so it stays lightweight.
+private struct AlbumProgressDiagnosticsSnapshot: Equatable {
+    let isAlbumLevel: Bool
+    let suppliedTrackCount: Int
+    let totalTracks: Int?
+    let boundaryCount: Int
+}
+#endif
+
+private extension View {
+    @ViewBuilder
+    func logAlbumProgressDiagnostics(
+        _ display: AlbumProgressDisplay,
+        tracks: [PlaybackTrackReference],
+        logger: Logger
+    ) -> some View {
+        #if DEBUG
+        self.onChange(
+            of: AlbumProgressDiagnosticsSnapshot(
+                isAlbumLevel: display.isAlbumLevel,
+                suppliedTrackCount: tracks.count,
+                totalTracks: display.totalTracks,
+                boundaryCount: display.normalizedTrackBoundaries.count
+            ),
+            initial: true
+        ) { _, snapshot in
+            logger.debug(
+                "Album progress mode=\(snapshot.isAlbumLevel ? "album" : "track", privacy: .public) suppliedTracks=\(snapshot.suppliedTrackCount, privacy: .public) totalTracks=\(snapshot.totalTracks.map(String.init) ?? "nil", privacy: .public) boundaries=\(snapshot.boundaryCount, privacy: .public)"
+            )
+        }
+        #else
+        self
+        #endif
     }
 }
 
