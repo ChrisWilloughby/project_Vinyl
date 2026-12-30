@@ -99,9 +99,135 @@ func webAPIPlaybackRoutingDecision(for error: Error?) -> WebAPIPlaybackRoutingDe
 /// context is the requested album, so a stale "something is playing" read
 /// left over from a previous album can never be mistaken for confirmation
 /// of a different one. Normalizes both sides before comparing.
-func webAPIConfirmsPlayback(isPlaying: Bool, contextURI: String?, requestedAlbumURI: String) -> Bool {
+///
+/// Strengthened (Phase 04B.2e.2a): a matching context URI is no longer
+/// sufficient on its own — physical-device testing verified Spotify can
+/// report a context that nominally matches the requested album while
+/// actually resuming unrelated, previously-queued content (most visibly
+/// after an App Remote cold-start activation). `identityEvidence`
+/// (computed by `trackIdentityEvidence`) overrides a matching context when
+/// it explicitly contradicts the requested album; it never *blocks*
+/// confirmation on its own when merely inconclusive, so incomplete cached
+/// metadata or a missing `album` field can never reject legitimate
+/// playback. Defaults to `.inconclusive` so existing callers that don't
+/// (or can't) supply identity evidence keep their prior behavior exactly.
+func webAPIConfirmsPlayback(
+    isPlaying: Bool,
+    contextURI: String?,
+    requestedAlbumURI: String,
+    identityEvidence: TrackIdentityEvidence = .inconclusive
+) -> Bool {
     guard isPlaying, let contextURI else { return false }
-    return normalizedSpotifyURI(contextURI) == normalizedSpotifyURI(requestedAlbumURI)
+    guard normalizedSpotifyURI(contextURI) == normalizedSpotifyURI(requestedAlbumURI) else { return false }
+    return identityEvidence != .contradictsRequestedAlbum
+}
+
+// MARK: - Playback identity validation (Phase 04B.2e.2a)
+
+/// What's known about whether a reported playback item's track identity
+/// is consistent with a requested/confirmed album — deliberately a
+/// three-state result, never a plain `Bool`: an absence of evidence must
+/// never be conflated with evidence *against* a match, so a caller can
+/// treat "inconclusive" as "don't block" while still treating
+/// "contradicts" as a hard veto.
+enum TrackIdentityEvidence: Equatable {
+    /// Explicit, positive evidence this is the requested album (the
+    /// reported track's own album id matches, or its track id — or its
+    /// relinked-from id — appears in the cached album track listing).
+    case matchesRequestedAlbum
+    /// Explicit, positive evidence this is *not* the requested album (the
+    /// reported track's own album id differs, or the reported item isn't
+    /// a track at all). Strong enough to override an otherwise-matching
+    /// playback context.
+    case contradictsRequestedAlbum
+    /// No decisive evidence either way — missing fields, an empty/
+    /// incomplete cached track listing, or a track id that simply isn't
+    /// in that listing (which alone never proves anything, since the same
+    /// recording can legitimately carry a different track id across
+    /// album editions/reissues, and the cache itself can be incomplete).
+    case inconclusive
+}
+
+/// Validates a reported playback item's track identity against a
+/// requested/confirmed album — Phase 04B.2e.2a. Checked in order from
+/// strongest to weakest evidence:
+///
+/// 1. A non-`"track"` `currently_playing_type` (an episode or ad) can
+///    never be the requested album, regardless of any other field.
+/// 2. The reported track's own embedded album id (`item.album.id`,
+///    decoded in Phase 04B.2e.1b) — explicit agreement or disagreement
+///    with `requestedAlbumID` is the most direct evidence available, and
+///    is checked before falling back to track-id matching.
+/// 3. The reported track id, or — for a regionally relinked track —
+///    its `linked_from.id` (the original catalog id, which is what the
+///    cached listing actually contains), appearing in `cachedTrackIDs`.
+///    Presence confirms; *absence* here is never treated as contradiction
+///    (only `.inconclusive`), since the cached listing can be incomplete
+///    and the same recording can carry a different id on another edition.
+/// 4. Otherwise `.inconclusive` — no evidence either way.
+func trackIdentityEvidence(
+    requestedAlbumID: String,
+    reportedTrackID: String?,
+    reportedTrackAlbumID: String?,
+    reportedLinkedFromTrackID: String?,
+    currentlyPlayingType: String?,
+    cachedTrackIDs: Set<String>
+) -> TrackIdentityEvidence {
+    if let currentlyPlayingType, !currentlyPlayingType.isEmpty, currentlyPlayingType != "track" {
+        return .contradictsRequestedAlbum
+    }
+    if let reportedTrackAlbumID, !requestedAlbumID.isEmpty {
+        return reportedTrackAlbumID == requestedAlbumID ? .matchesRequestedAlbum : .contradictsRequestedAlbum
+    }
+    if !cachedTrackIDs.isEmpty {
+        if let reportedTrackID, cachedTrackIDs.contains(reportedTrackID) {
+            return .matchesRequestedAlbum
+        }
+        if let reportedLinkedFromTrackID, cachedTrackIDs.contains(reportedLinkedFromTrackID) {
+            return .matchesRequestedAlbum
+        }
+    }
+    return .inconclusive
+}
+
+/// Whether a freshly fetched playback state should actually be merged
+/// into the confirmed album info — pure gate shared by scheduled
+/// synchronization and control-command reconciliation (Phase 04B.2e.2a),
+/// since a user-initiated Spotify switch between a control tap and its
+/// reconciliation fetch is exactly as capable of producing contradictory
+/// evidence as scheduled sync is. Only explicit contradiction blocks the
+/// merge — inconclusive evidence still applies normally, so this can
+/// never reject legitimate playback just because metadata was incomplete.
+func shouldApplyReconciledTrack(identityEvidence: TrackIdentityEvidence) -> Bool {
+    identityEvidence != .contradictsRequestedAlbum
+}
+
+/// What a cold-start App Remote activation's Web API confirmation loop
+/// should do about one fetched sample whose track identity contradicts
+/// the requested album — Phase 04B.2e.2a §2. Distinct from the direct
+/// Web API playback path, which already issues the correct
+/// `context_uri`+`offset` command up front and therefore never needs a
+/// corrective resend; this exists only for the App Remote fallback, where
+/// physical-device testing verified cold activation can wake Spotify
+/// successfully (an active device appears) while Spotify actually resumes
+/// unrelated, previously-queued content rather than starting the
+/// requested album. Bounded to at most one corrective command per
+/// request regardless of how many further contradicting/inconclusive
+/// samples a confirmation loop observes afterward.
+enum ColdStartCorrectiveAction: Equatable {
+    case issueCorrectiveStartAlbumPlayback
+    case none
+}
+
+func coldStartCorrectiveAction(
+    identityEvidence: TrackIdentityEvidence,
+    hasActiveDevice: Bool,
+    correctiveCommandAlreadyIssued: Bool
+) -> ColdStartCorrectiveAction {
+    guard identityEvidence == .contradictsRequestedAlbum, hasActiveDevice, !correctiveCommandAlreadyIssued else {
+        return .none
+    }
+    return .issueCorrectiveStartAlbumPlayback
 }
 
 // MARK: - Album boundary (Phase 04B.2b)
@@ -156,8 +282,18 @@ func isFirstTrackInAlbum(discNumber: Int?, trackNumber: Int?, tracks: [PlaybackT
 /// as confirmed as a playing one, so pausing can never make this `false`
 /// by itself — only starting a genuinely new, not-yet-confirmed request
 /// (or another control command already in flight) does.
-func canUsePlaybackControls(isCurrentRequestConfirmed: Bool, isControlInFlight: Bool) -> Bool {
-    isCurrentRequestConfirmed && !isControlInFlight
+///
+/// `isExternalPlaybackActive` (Phase 04B.2c, folded in here in Phase
+/// 04B.2e.2a.1 so `PlaybackManager.canUseControls`'s external-playback
+/// guard is itself directly testable rather than a bare extra `guard`
+/// line around this call): while Spotify is reporting playback outside
+/// the confirmed album, there's no reliable album/track context left to
+/// act on, so controls stay disabled regardless of the other two
+/// parameters. Defaults to `false` so every existing two-argument call
+/// site keeps its exact prior behavior.
+func canUsePlaybackControls(isCurrentRequestConfirmed: Bool, isControlInFlight: Bool, isExternalPlaybackActive: Bool = false) -> Bool {
+    guard !isExternalPlaybackActive else { return false }
+    return isCurrentRequestConfirmed && !isControlInFlight
 }
 
 /// Whether a `playAlbum` call should be treated as a no-op replay of the
@@ -173,6 +309,35 @@ func canUsePlaybackControls(isCurrentRequestConfirmed: Bool, isControlInFlight: 
 func isReplayOfConfirmedAlbum(requestedAlbumURI: String, lastConfirmedAlbumURI: String?) -> Bool {
     guard let lastConfirmedAlbumURI else { return false }
     return normalizedSpotifyURI(requestedAlbumURI) == normalizedSpotifyURI(lastConfirmedAlbumURI)
+}
+
+/// Whether a `playAlbum` request — or the Album Sleeve's "Play Album"
+/// button that triggers it — should be blocked as a no-op replay of the
+/// already-confirmed session. Deliberately the single piece of logic
+/// shared by both `PlaybackManager.playAlbum`'s own guard and
+/// `AlbumSleeveView`'s button `.disabled` state (Phase 04B.2e.2a.1 fix):
+/// the two were previously only *coincidentally* in sync, since the
+/// button computed its own disabled state from a bare
+/// `isReplayOfConfirmedAlbum` check with no external-playback bypass —
+/// which left "Play Album" permanently disabled for the previously
+/// confirmed album the instant Spotify was reported playing elsewhere,
+/// even though `playAlbum` itself already special-cased exactly that
+/// situation. Routing both through this one function makes that drift
+/// impossible going forward.
+///
+/// Mirrors `isReplayOfConfirmedAlbum` exactly, except once live
+/// synchronization has confirmed playback drifted outside
+/// `lastConfirmedAlbumURI` (`isExternalPlaybackActive`) — at that point
+/// `lastConfirmedAlbumURI` no longer describes anything actually
+/// playing, so replaying *any* album, including the one last confirmed,
+/// must never be blocked.
+func isPlaybackRequestBlockedAsReplay(
+    requestedAlbumURI: String,
+    lastConfirmedAlbumURI: String?,
+    isExternalPlaybackActive: Bool
+) -> Bool {
+    guard !isExternalPlaybackActive else { return false }
+    return isReplayOfConfirmedAlbum(requestedAlbumURI: requestedAlbumURI, lastConfirmedAlbumURI: lastConfirmedAlbumURI)
 }
 
 /// Whether the next-track control is safe to use — pure form of
@@ -448,17 +613,39 @@ enum PlaybackSyncOutcome: Equatable {
     case ignore
 }
 
+/// Strengthened (Phase 04B.2e.2a): `identityEvidence` can override what
+/// the context URI alone would suggest, in both directions —
+/// contradicting evidence vetoes an otherwise-matching context (verified
+/// via physical-device testing: Spotify can report a context that matches
+/// while actually playing unrelated, previously-queued content, most
+/// visibly right after an App Remote cold-start activation), and matching
+/// evidence rescues a missing/mismatched context (e.g. the brief window
+/// right after playback starts, before Spotify's own context field has
+/// propagated) rather than falsely flagging the user's own album as
+/// external. Merely `.inconclusive` evidence changes nothing — the
+/// original context-URI-only rule still applies exactly as before, which
+/// is also what every caller that doesn't supply identity evidence at all
+/// (the default) continues to get.
 func playbackSyncOutcome(
     currentAlbumURI: String,
     reportedContextURI: String?,
     reportedTrackTitle: String?,
-    isPlaying: Bool
+    isPlaying: Bool,
+    identityEvidence: TrackIdentityEvidence = .inconclusive
 ) -> PlaybackSyncOutcome {
-    if let reportedContextURI, normalizedSpotifyURI(reportedContextURI) == normalizedSpotifyURI(currentAlbumURI) {
+    switch identityEvidence {
+    case .matchesRequestedAlbum:
         return .reconcileWithinAlbum
+    case .contradictsRequestedAlbum:
+        guard isPlaying else { return .ignore }
+        return .markExternal(contextURI: reportedContextURI, trackTitle: reportedTrackTitle, isPlaying: true)
+    case .inconclusive:
+        if let reportedContextURI, normalizedSpotifyURI(reportedContextURI) == normalizedSpotifyURI(currentAlbumURI) {
+            return .reconcileWithinAlbum
+        }
+        guard isPlaying else { return .ignore }
+        return .markExternal(contextURI: reportedContextURI, trackTitle: reportedTrackTitle, isPlaying: true)
     }
-    guard isPlaying else { return .ignore }
-    return .markExternal(contextURI: reportedContextURI, trackTitle: reportedTrackTitle, isPlaying: true)
 }
 
 /// Whether a scheduled synchronization fetch should even be attempted right
@@ -481,4 +668,39 @@ func shouldPerformScheduledSync(isControlCommandInFlight: Bool, isPlaybackReques
 /// reference.
 func shouldClearSyncLoopTask(taskGeneration: Int, currentGeneration: Int) -> Bool {
     taskGeneration == currentGeneration
+}
+
+// MARK: - Now Playing display state (Phase 04B.2e.2a.1 — Playback Reclamation)
+
+/// Pure form of `PlaybackManager.nowPlayingDisplayState` — what Now
+/// Playing should actually render given the manager's own state, factored
+/// out so the priority rule (external snapshot, then the last confirmed
+/// album, then whatever `status` itself says) is directly testable
+/// without a live `PlaybackManager`.
+///
+/// This priority is also what makes reclaiming playback from "Playing
+/// Elsewhere" behave correctly while a new request is still in flight:
+/// `PlaybackManager` no longer clears `externalPlayback` the instant a new
+/// `playAlbum` request begins (see that type's `status` `didSet`) —
+/// clearing it only once the new request is itself confirmed — so this
+/// function keeps returning `.external` for the whole in-flight window
+/// rather than falling through to `lastConfirmedInfo` and showing a stale,
+/// no-longer-accurate album as though it were still playing.
+func resolvedNowPlayingDisplayState(
+    externalPlayback: ExternalPlaybackSnapshot?,
+    lastConfirmedInfo: NowPlayingAlbumInfo?,
+    status: AlbumPlaybackStatus
+) -> NowPlayingDisplayState {
+    if let externalPlayback {
+        return .external(externalPlayback)
+    }
+    if let lastConfirmedInfo {
+        return .confirmed(lastConfirmedInfo)
+    }
+    switch status {
+    case .starting, .unconfirmed:
+        return .awaitingConfirmation
+    case .idle, .noActiveDevice, .rateLimited, .rejected, .connectionUnavailable, .confirmed:
+        return .empty
+    }
 }

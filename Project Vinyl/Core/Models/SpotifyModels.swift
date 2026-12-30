@@ -145,11 +145,42 @@ struct SpotifyPlaybackItem: Decodable {
     let id: String
     let name: String
     let durationMs: Int?
+    /// The track's own album — distinct from `SpotifyPlaybackState.context`
+    /// (the *playback* context the session was started from). Decoded for
+    /// diagnostic visibility only (Phase 04B.2e.1b investigation); no
+    /// production code reads this — album identity for production
+    /// playback decisions still comes exclusively from `context.uri`,
+    /// matching `playbackSyncOutcome`'s existing design.
+    let album: SpotifyPlaybackItemAlbum?
+    let artists: [SpotifySimplifiedArtist]?
+    /// Present when Spotify served a regionally relinked substitute for
+    /// the originally cataloged track — `linked_from.id` is the
+    /// *original* catalog track id (what a cached album track listing
+    /// actually contains), distinct from `id` above (the relinked track
+    /// that's actually playing). Used for identity validation (Phase
+    /// 04B.2e.2a) so a relinked track is never mistaken for an unrelated
+    /// one just because its own `id` doesn't appear in the cache.
+    let linkedFrom: SpotifyPlaybackLinkedTrack?
 
     enum CodingKeys: String, CodingKey {
-        case id, name
+        case id, name, album, artists
         case durationMs = "duration_ms"
+        case linkedFrom = "linked_from"
     }
+}
+
+/// The track's own album, as embedded in a playback item — Spotify's
+/// player-state response nests a simplified album object here (just
+/// `id`/`name`), not the full `SpotifyAlbum` shape.
+struct SpotifyPlaybackItemAlbum: Decodable {
+    let id: String
+    let name: String
+}
+
+/// The original catalog track a regionally relinked `SpotifyPlaybackItem`
+/// was substituted for — only `id` is needed for identity validation.
+struct SpotifyPlaybackLinkedTrack: Decodable {
+    let id: String
 }
 
 /// Spotify's supported values for `PUT /me/player/repeat`'s `state` query
@@ -175,10 +206,16 @@ struct SpotifyPlaybackState: Decodable {
     let item: SpotifyPlaybackItem?
     let device: SpotifyDevice?
     let context: SpotifyPlaybackContext?
+    /// Spotify's own classification of what `item` actually is (e.g.
+    /// `"track"`, `"episode"`, `"ad"`, `"unknown"`) — decoded for
+    /// diagnostic visibility only (Phase 04B.2e.1b investigation into
+    /// unsupported playback item types); no production code reads this.
+    let currentlyPlayingType: String?
 
     enum CodingKeys: String, CodingKey {
         case item, device, context
         case isPlaying = "is_playing"
         case progressMs = "progress_ms"
+        case currentlyPlayingType = "currently_playing_type"
     }
 }

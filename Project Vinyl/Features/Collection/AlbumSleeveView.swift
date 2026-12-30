@@ -167,8 +167,21 @@ struct AlbumSleeveView: View {
     /// a redundant second Spotify application handoff if the active device
     /// had since gone idle. Pausing/resuming/skipping belong to Now
     /// Playing's own controls instead.
+    ///
+    /// Phase 04B.2e.2a.1 fix: routed through `isPlaybackRequestBlockedAsReplay`
+    /// (shared with `PlaybackManager.playAlbum`'s own internal guard)
+    /// rather than a bare `isReplayOfConfirmedAlbum` check — the previous
+    /// version had no external-playback bypass of its own, so once
+    /// Spotify was reported "Playing Elsewhere" this button stayed
+    /// disabled for the previously confirmed album even though `playAlbum`
+    /// itself would have happily started it, leaving the user with no way
+    /// to reclaim playback for exactly that album.
     private var isAlreadyCurrentAlbum: Bool {
-        isReplayOfConfirmedAlbum(requestedAlbumURI: album.albumURI, lastConfirmedAlbumURI: playbackManager.lastConfirmedInfo?.albumURI)
+        isPlaybackRequestBlockedAsReplay(
+            requestedAlbumURI: album.albumURI,
+            lastConfirmedAlbumURI: playbackManager.lastConfirmedInfo?.albumURI,
+            isExternalPlaybackActive: playbackManager.externalPlayback != nil
+        )
     }
 
     private func playAlbum() {
